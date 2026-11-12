@@ -56,8 +56,11 @@ public class RunResult {
             Map.entry("error", State.Type.FAILED),
             Map.entry("fail", State.Type.FAILED),
             Map.entry("runtime_error", State.Type.FAILED),
+            Map.entry("runtime error", State.Type.FAILED),
             Map.entry("warn", State.Type.WARNING),
+            Map.entry("partial success", State.Type.WARNING),
             Map.entry("skipped", State.Type.SKIPPED),
+            Map.entry("no-op", State.Type.SKIPPED),
             Map.entry("success", State.Type.SUCCESS),
             Map.entry("pass", State.Type.SUCCESS),
             // Fusion v2.0 emits "run" for a successfully executed model
