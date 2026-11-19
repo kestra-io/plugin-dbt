@@ -50,7 +50,11 @@ class RunnerTest {
     void complexDagLineage(Execution execution) {
         assertThat(execution.getState().getCurrent(), is(State.Type.SUCCESS));
 
-        List<AssetEmit> allEmitted = assetManagerFactory.allEmitted();
+        List<AssetEmit> projectEmits = assetManagerFactory.allEmitted().stream()
+            .filter(e -> e.outputs().stream().anyMatch(output -> "io.kestra.plugin.ee.assets.DbtProject".equals(output.getType())))
+            .toList();
+        List<AssetEmit> allEmitted = assetManagerFactory.allEmitted().stream().filter(e -> !projectEmits.contains(e)).toList();
+        assertThat("should record the dbt project once", projectEmits, hasSize(1));
         assertThat("should emit exactly 8 model assets", allEmitted, hasSize(8));
 
         /*
