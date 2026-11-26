@@ -154,15 +154,19 @@ public abstract class ResultParser {
      */
     public static ManifestResult parseManifestWithAssets(RunContext runContext, File file, File runResultsFile, boolean parseRunResults)
         throws IOException, IllegalVariableEvaluationException {
-        return parseManifestWithAssets(runContext, file, runResultsFile, parseRunResults, TableScope.NONE);
+        return parseManifestWithAssets(runContext, file, runResultsFile, parseRunResults, TableScope.NONE, true);
     }
 
-    /** {@code scope} is the Database the tables belong to, which their ids start with. */
-    public static ManifestResult parseManifestWithAssets(RunContext runContext, File file, File runResultsFile, boolean parseRunResults, TableScope scope)
-        throws IOException, IllegalVariableEvaluationException {
+    /**
+     * @param scope the Database the tables belong to, which their ids start with
+     * @param runResultsCoverRun false when the run ran several dbt commands, so run_results lists only the last one's
+     *        nodes and every node of the manifest is written but those it reports errored or skipped
+     */
+    public static ManifestResult parseManifestWithAssets(RunContext runContext, File file, File runResultsFile, boolean parseRunResults, TableScope scope,
+        boolean runResultsCoverRun) throws IOException, IllegalVariableEvaluationException {
         var parsed = readRunResultQuietly(runResultsFile);
         var runResultsUnreadable = parseRunResults && parsed == null && runResultsFile != null && runResultsFile.exists();
-        return parseManifestWithAssets(runContext, file, true, Map.of(), parseRunResults ? parsed : null, parsed, runResultsUnreadable, scope);
+        return parseManifestWithAssets(runContext, file, true, Map.of(), parseRunResults ? parsed : null, parsed, runResultsUnreadable, scope, runResultsCoverRun);
     }
 
     /**
@@ -183,11 +187,11 @@ public abstract class ResultParser {
      */
     public static ManifestResult parseManifestWithAssets(RunContext runContext, File file, boolean emitLineage, Map<String, Object> assetMetadata, RunResult runResult,
         RunResult buildResult) throws IOException, IllegalVariableEvaluationException {
-        return parseManifestWithAssets(runContext, file, emitLineage, assetMetadata, runResult, buildResult, false, TableScope.NONE);
+        return parseManifestWithAssets(runContext, file, emitLineage, assetMetadata, runResult, buildResult, false, TableScope.NONE, true);
     }
 
     private static ManifestResult parseManifestWithAssets(RunContext runContext, File file, boolean emitLineage, Map<String, Object> assetMetadata, RunResult runResult,
-        RunResult buildResult, boolean runResultsUnreadable, TableScope scope) throws IOException, IllegalVariableEvaluationException {
+        RunResult buildResult, boolean runResultsUnreadable, TableScope scope, boolean runResultsCoverRun) throws IOException, IllegalVariableEvaluationException {
         Manifest manifest = null;
         boolean fullyEmitted = true;
         List<String> assetIds = List.of();
@@ -208,12 +212,14 @@ public abstract class ResultParser {
             if (emitLineage) {
                 Map<String, Map<String, Object>> testMetadata = testStatusMetadata(manifest, runResult);
                 Set<String> clearableNodes = runResultsUnreadable ? assetNodes.keySet() : testedNodes(manifest, runResult);
-                Optional<Set<String>> writtenNodes = builtNodes(runContext, buildResult).map(built ->
-                {
-                    Set<String> written = new HashSet<>(built);
-                    written.addAll(testMetadata.keySet());
-                    return written;
-                });
+                Optional<Set<String>> writtenNodes = runResultsCoverRun
+                    ? builtNodes(runContext, buildResult).map(built ->
+                    {
+                        Set<String> written = new HashSet<>(built);
+                        written.addAll(testMetadata.keySet());
+                        return written;
+                    })
+                    : Optional.of(withoutFailedNodes(runContext, assetNodes.keySet(), buildResult));
                 fullyEmitted = emitAssets(runContext, assetNodes, projectAsset(runContext, manifest), assetMetadata, testMetadata, clearableNodes, writtenNodes);
             } else {
                 runContext.logger().debug("Lineage already emitted for this run, skipping {} assets", assetIds.size());
@@ -249,12 +255,15 @@ public abstract class ResultParser {
      */
     public static URI parseRunResult(RunContext runContext, File file, Manifest manifest, boolean attachAssets, RunResult preParsed)
         throws IOException, IllegalVariableEvaluationException {
-        return parseRunResult(runContext, file, manifest, attachAssets, preParsed, TableScope.NONE);
+        return parseRunResult(runContext, file, manifest, attachAssets, preParsed, TableScope.NONE, true);
     }
 
-    /** {@code scope} must be the one the manifest was parsed with, so both writes of a table agree. */
-    public static URI parseRunResult(RunContext runContext, File file, Manifest manifest, boolean attachAssets, RunResult preParsed, TableScope scope)
-        throws IOException, IllegalVariableEvaluationException {
+    /**
+     * @param scope must be the one the manifest was parsed with, so both writes of a table agree
+     * @param runResultsCoverRun as for {@link #parseManifestWithAssets(RunContext, File, File, boolean, TableScope, boolean)}
+     */
+    public static URI parseRunResult(RunContext runContext, File file, Manifest manifest, boolean attachAssets, RunResult preParsed, TableScope scope,
+        boolean runResultsCoverRun) throws IOException, IllegalVariableEvaluationException {
         RunResult result = preParsed != null ? preParsed : MAPPER.readValue(file, RunResult.class);
 
         // One warning per distinct unknown status, not per node.
@@ -267,7 +276,7 @@ public abstract class ResultParser {
 
         Map<String, ModelAsset> modelAssets = (manifest == null || !attachAssets) ? Map.of() : extractAssetNodes(manifest, scope);
         String projectId = manifest == null ? null : Optional.ofNullable(projectAsset(runContext, manifest)).map(Asset::getId).orElse(null);
-        boolean building = isBuildingCommand(result);
+        boolean building = !runResultsCoverRun || isBuildingCommand(result);
 
         // Emit one dynamic taskrun per dbt model (the UI timeline "bars"), attaching that model's
         // own status/message/failures as logs riding with its taskrun so they render inline under
@@ -596,6 +605,17 @@ public abstract class ResultParser {
                 .map(RunResult.Result::getUniqueId)
                 .collect(Collectors.toSet())
         );
+    }
+
+    // The nodes of the manifest but those run_results reports errored or skipped, for run_results that list only the last of several commands.
+    private static Set<String> withoutFailedNodes(RunContext runContext, Set<String> nodes, RunResult runResult) {
+        Set<String> written = new HashSet<>(nodes);
+        if (runResult != null && runResult.getResults() != null) {
+            runResult.getResults().stream()
+                .filter(result -> result.getUniqueId() != null && !isBuilt(result))
+                .forEach(result -> written.remove(result.getUniqueId()));
+        }
+        return written;
     }
 
     // run_results older than dbt 1.0 carry no args: their statuses then decide alone.
