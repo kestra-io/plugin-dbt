@@ -10,6 +10,7 @@ import java.util.*;
 import java.util.List;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.stream.Stream;
 
 import org.apache.commons.io.FileUtils;
 import org.apache.commons.lang3.StringUtils;
@@ -579,7 +580,6 @@ public class DbtCLI extends AbstractExecScript implements RunnableTask<DbtCLI.Ou
             }
 
             var rCommands = runContext.render(this.commands).asList(String.class);
-            TableScope tableScope = tableScope(runContext, profilesString, projectWorkingDirectory, rCommands);
 
             if (rEngine == Engine.FUSION && rCommands.stream().anyMatch(command -> command.contains("--partial-parse") || command.contains("--no-partial-parse"))) {
                 logger.warn("The '--partial-parse' and '--no-partial-parse' flags are not supported by the FUSION engine and will be silently ignored by dbt.");
@@ -637,11 +637,11 @@ public class DbtCLI extends AbstractExecScript implements RunnableTask<DbtCLI.Ou
                     ? so
                     : ScriptOutput.builder().exitCode(1).outputFiles(new HashMap<>()).build();
 
-                var failedGraph = parseRunResults(runContext, projectWorkingDirectory, runResults, storeManifestKvStore, loggedStatuses, tableScope);
+                var failedGraph = parseRunResults(runContext, projectWorkingDirectory, runResults, storeManifestKvStore, loggedStatuses, tableScope(runContext, profilesString, commandsWrapper.getWorkingDirectory(), projectWorkingDirectory, rCommands));
                 throw new RunnableTaskException(e.getMessage(), output(runResults, failedGraph, hasWarning.get(), rOutputCompiledSql));
             }
 
-            var graph = parseRunResults(runContext, projectWorkingDirectory, runResults, storeManifestKvStore, loggedStatuses, tableScope);
+            var graph = parseRunResults(runContext, projectWorkingDirectory, runResults, storeManifestKvStore, loggedStatuses, tableScope(runContext, profilesString, commandsWrapper.getWorkingDirectory(), projectWorkingDirectory, rCommands));
             return output(runResults, graph, hasWarning.get(), rOutputCompiledSql);
         } finally {
             if (alerter != null) {
@@ -662,7 +662,8 @@ public class DbtCLI extends AbstractExecScript implements RunnableTask<DbtCLI.Ou
         return new WebhookAlerter(runContext, rUrl, rLevel);
     }
 
-    private TableScope tableScope(RunContext runContext, String profilesString, Path projectWorkingDirectory, List<String> commands) throws IllegalVariableEvaluationException {
+    private TableScope tableScope(RunContext runContext, String profilesString, Path workingDirectory, Path projectWorkingDirectory, List<String> commands)
+        throws IllegalVariableEvaluationException {
         String rDatabaseAsset = runContext.render(this.databaseAsset).as(String.class).orElse(null);
         if (rDatabaseAsset != null && !rDatabaseAsset.isBlank()) {
             return new TableScope(rDatabaseAsset, null);
@@ -670,12 +671,12 @@ public class DbtCLI extends AbstractExecScript implements RunnableTask<DbtCLI.Ou
         Map<String, String> rEnv = runContext.render(this.getEnv()).asMap(String.class, String.class);
         String profilesContent = profilesString;
         if (profilesContent == null || profilesContent.isBlank()) {
-            Path existing = projectWorkingDirectory.resolve("profiles.yml");
-            try {
-                profilesContent = Files.exists(existing) ? Files.readString(existing) : null;
-            } catch (IOException e) {
-                profilesContent = null;
-            }
+            profilesContent = Stream.of(workingDirectory, projectWorkingDirectory)
+                .map(directory -> directory.resolve("profiles.yml"))
+                .filter(Files::exists)
+                .findFirst()
+                .map(DbtCLI::readQuietly)
+                .orElse(null);
         }
         Optional<ProfileLocator.Target> target = ProfileLocator.locate(profilesContent, projectWorkingDirectory, commands, rEnv);
         if (target.isEmpty()) {
@@ -684,7 +685,15 @@ public class DbtCLI extends AbstractExecScript implements RunnableTask<DbtCLI.Ou
         return new TableScope(null, target.orElse(null));
     }
 
-    private ModelGraph.Stored parseRunResults(RunContext runContext, Path projectWorkingDirectory, ScriptOutput run, KVStore storeManifestKvStore, Map<String, String> loggedStatuses, TableScope tableScope)
+    private static String readQuietly(Path file) {
+        try {
+            return Files.readString(file);
+        } catch (IOException e) {
+            return null;
+        }
+    }
+
+        private ModelGraph.Stored parseRunResults(RunContext runContext, Path projectWorkingDirectory, ScriptOutput run, KVStore storeManifestKvStore, Map<String, String> loggedStatuses, TableScope tableScope)
         throws IllegalVariableEvaluationException, IOException {
         File manifestFile = projectWorkingDirectory.resolve("target/manifest.json").toFile();
         File runResultsFile = projectWorkingDirectory.resolve("target/run_results.json").toFile();
