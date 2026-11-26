@@ -411,7 +411,7 @@ import lombok.extern.jackson.Jacksonized;
 public class DbtCLI extends AbstractExecScript implements RunnableTask<DbtCLI.Output> {
     private static final String CORE_IMAGE = "ghcr.io/kestra-io/dbt";
     private static final String FUSION_IMAGE = "ghcr.io/kestra-io/dbt-fusion";
-
+    // dbt commands that leave target/run_results.json as the previous command wrote it.
     @Schema(
         title = "dbt commands to execute",
         description = "Ordered CLI commands. Lines starting with `dbt` inherit `--project-dir` when `projectDir` is set and append `--log-format` unless `logFormat` is `NONE`."
@@ -637,11 +637,11 @@ public class DbtCLI extends AbstractExecScript implements RunnableTask<DbtCLI.Ou
                     ? so
                     : ScriptOutput.builder().exitCode(1).outputFiles(new HashMap<>()).build();
 
-                var failedGraph = parseRunResults(runContext, projectWorkingDirectory, runResults, storeManifestKvStore, loggedStatuses, tableScope(runContext, profilesString, commandsWrapper.getWorkingDirectory(), projectWorkingDirectory, rCommands));
+                var failedGraph = parseRunResults(runContext, projectWorkingDirectory, runResults, storeManifestKvStore, loggedStatuses, tableScope(runContext, profilesString, commandsWrapper.getWorkingDirectory(), projectWorkingDirectory, rCommands), runResults.getExitCode() != 0 || runResultsCoverRun(rCommands));
                 throw new RunnableTaskException(e.getMessage(), output(runResults, failedGraph, hasWarning.get(), rOutputCompiledSql));
             }
 
-            var graph = parseRunResults(runContext, projectWorkingDirectory, runResults, storeManifestKvStore, loggedStatuses, tableScope(runContext, profilesString, commandsWrapper.getWorkingDirectory(), projectWorkingDirectory, rCommands));
+            var graph = parseRunResults(runContext, projectWorkingDirectory, runResults, storeManifestKvStore, loggedStatuses, tableScope(runContext, profilesString, commandsWrapper.getWorkingDirectory(), projectWorkingDirectory, rCommands), runResults.getExitCode() != 0 || runResultsCoverRun(rCommands));
             return output(runResults, graph, hasWarning.get(), rOutputCompiledSql);
         } finally {
             if (alerter != null) {
@@ -699,7 +699,15 @@ public class DbtCLI extends AbstractExecScript implements RunnableTask<DbtCLI.Ou
         }
     }
 
-        private ModelGraph.Stored parseRunResults(RunContext runContext, Path projectWorkingDirectory, ScriptOutput run, KVStore storeManifestKvStore, Map<String, String> loggedStatuses, TableScope tableScope)
+    // Each dbt command but a few overwrites run_results.json, so it lists what was built only when the one building command is the last to write it.
+    static boolean runResultsCoverRun(List<String> commands) {
+        List<DbtInvocations.Invocation> writers = DbtInvocations.parse(commands).stream().filter(DbtInvocations.Invocation::writesRunResults).toList();
+        long building = writers.stream().filter(DbtInvocations.Invocation::builds).count();
+        return building == 0 || building == 1 && writers.getLast().builds();
+    }
+
+    private ModelGraph.Stored parseRunResults(RunContext runContext, Path projectWorkingDirectory, ScriptOutput run, KVStore storeManifestKvStore, Map<String, String> loggedStatuses, TableScope tableScope,
+        boolean runResultsCoverRun)
         throws IllegalVariableEvaluationException, IOException {
         File manifestFile = projectWorkingDirectory.resolve("target/manifest.json").toFile();
         File runResultsFile = projectWorkingDirectory.resolve("target/run_results.json").toFile();
@@ -721,7 +729,7 @@ public class DbtCLI extends AbstractExecScript implements RunnableTask<DbtCLI.Ou
             // each model's asset metadata, and the parsed result rides back for parseRunResult below
             // instead of being read from disk a second time.
             ResultParser.ManifestResult manifestResult = ResultParser.parseManifestWithAssets(
-                runContext, manifestFile, runResultsFile, rParseRunResults, tableScope
+                runContext, manifestFile, runResultsFile, rParseRunResults, tableScope, runResultsCoverRun
             );
             runContext.logger().info(
                 "Manifest parse done. uri={}, metadata={}, nodes={}",
@@ -735,7 +743,7 @@ public class DbtCLI extends AbstractExecScript implements RunnableTask<DbtCLI.Ou
         }
 
         if (rParseRunResults && runResultsFile.exists()) {
-            URI results = ResultParser.parseRunResult(runContext, runResultsFile, manifest, true, preParsedRunResults, tableScope);
+            URI results = ResultParser.parseRunResult(runContext, runResultsFile, manifest, true, preParsedRunResults, tableScope, runResultsCoverRun);
             run.getOutputFiles().put("run_results.json", results);
         }
 
