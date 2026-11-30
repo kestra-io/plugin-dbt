@@ -16,6 +16,7 @@ import org.slf4j.event.Level;
 import io.kestra.core.junit.annotations.KestraTest;
 import io.kestra.core.models.executions.LogEntry;
 import io.kestra.core.models.executions.TaskRun;
+import io.kestra.core.models.flows.State;
 import io.kestra.core.models.property.Property;
 import io.kestra.core.queues.QueueFactoryInterface;
 import io.kestra.core.queues.QueueInterface;
@@ -584,6 +585,54 @@ class ResultParserTest {
     }
 
     @Test
+    void parseManifestWithAssets_shouldNotCountATestWithAnUnknownStatus() throws Exception {
+        var runContext = mockRunContext();
+        var manifestFile = runContext.workingDir().path(true).resolve("manifest.json");
+        Files.writeString(manifestFile, """
+            {
+              "nodes": {
+                "model.analytics.stg_orders": {
+                  "resource_type": "model", "database": "analytics", "schema": "staging",
+                  "name": "stg_orders", "unique_id": "model.analytics.stg_orders"
+                },
+                "test.analytics.ok_stg_orders_id": {
+                  "resource_type": "test",
+                  "unique_id": "test.analytics.ok_stg_orders_id",
+                  "depends_on": {"nodes": ["model.analytics.stg_orders"]}
+                },
+                "test.analytics.odd_stg_orders_id": {
+                  "resource_type": "test",
+                  "unique_id": "test.analytics.odd_stg_orders_id",
+                  "depends_on": {"nodes": ["model.analytics.stg_orders"]}
+                }
+              },
+              "parent_map": {
+                "model.analytics.stg_orders": [],
+                "test.analytics.ok_stg_orders_id": ["model.analytics.stg_orders"],
+                "test.analytics.odd_stg_orders_id": ["model.analytics.stg_orders"]
+              }
+            }
+            """);
+
+        var runResultsFile = runContext.workingDir().path(true).resolve("run_results.json");
+        Files.writeString(runResultsFile, """
+            {
+              "results": [
+                {"status": "pass", "unique_id": "test.analytics.ok_stg_orders_id", "failures": 0, "adapter_response": {}, "timing": []},
+                {"status": "mystery", "unique_id": "test.analytics.odd_stg_orders_id", "failures": 0, "adapter_response": {}, "timing": []}
+              ]
+            }
+            """);
+
+        ResultParser.parseManifestWithAssets(runContext, manifestFile.toFile(), runResultsFile.toFile());
+
+        var stgOrders = findEmitWithOutput(runContext.assets().emitted(), "analytics.staging.stg_orders").outputs().getFirst();
+        assertThat(stgOrders.getMetadata().get("dbtTestStatus"), is("pass"));
+        assertThat(stgOrders.getMetadata().get("dbtTestsTotal"), is(1));
+        assertThat(stgOrders.getMetadata().get("dbtTestsFailed"), is(0));
+    }
+
+    @Test
     void parseManifestWithAssets_shouldRollUpAMultiTargetTestOntoEveryModelItTargets() throws Exception {
         var runContext = mockRunContext();
         var manifestFile = runContext.workingDir().path(true).resolve("manifest.json");
@@ -1000,6 +1049,48 @@ class ResultParserTest {
             .filter(e -> e.outputs().stream().anyMatch(o -> o.getId().equals(outputId)))
             .findFirst()
             .orElse(null);
+    }
+
+    @Test
+    void parseRunResult_withReusedAndUnknownStatus_shouldSucceedAndWarnOnce() throws Exception {
+        var runContext = mockRunContext();
+        var runResultsFile = runContext.workingDir().path(true).resolve("run_results.json");
+        var timing = "[{\"name\": \"execute\", \"started_at\": \"2024-01-01T00:00:00Z\", \"completed_at\": \"2024-01-01T00:00:01Z\"}]";
+        Files.writeString(runResultsFile, """
+            {
+              "metadata": {},
+              "results": [
+                {"status": "success", "unique_id": "model.p.a", "execution_time": 1.0, "adapter_response": {}, "timing": TIMING},
+                {"status": "reused", "unique_id": "model.p.b", "execution_time": 0.0, "adapter_response": {}, "timing": TIMING},
+                {"status": "mystery", "unique_id": "model.p.c", "execution_time": 1.0, "adapter_response": {}, "timing": TIMING},
+                {"status": "mystery", "unique_id": "model.p.d", "execution_time": 1.0, "adapter_response": {}, "timing": TIMING}
+              ],
+              "elapsed_time": 2.0
+            }
+            """.replace("TIMING", timing));
+
+        List<LogEntry> logs = new CopyOnWriteArrayList<>();
+        Flux<LogEntry> receive = TestsUtils.receive(logQueue, l -> logs.add(l.getLeft()));
+
+        ResultParser.parseRunResult(runContext, runResultsFile.toFile(), null);
+
+        var states = runContext.dynamicWorkerResults().stream()
+            .map(r -> r.getTaskRun().getState().getCurrent())
+            .toList();
+        assertThat(states, hasSize(4));
+        assertThat(states.stream().allMatch(s -> s == State.Type.SUCCESS), is(true));
+
+        TestsUtils.awaitLog(logs, l -> l.getMessage() != null && l.getMessage().contains("Unknown dbt node status 'mystery'"));
+        // Logs are async: wait for a later model log so any duplicate WARN would already be in.
+        TestsUtils.awaitLog(logs, l -> l.getTaskRunId() != null && l.getMessage() != null && l.getMessage().contains("model.p.d"));
+        receive.blockLast();
+        assertThat(
+            List.copyOf(logs).stream()
+                .filter(l -> l.getMessage() != null && l.getMessage().contains("Unknown dbt node status"))
+                .filter(l -> l.getLevel() == Level.WARN)
+                .count(),
+            is(1L)
+        );
     }
 
     /**

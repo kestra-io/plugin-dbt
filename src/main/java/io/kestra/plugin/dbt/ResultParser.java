@@ -166,6 +166,14 @@ public abstract class ResultParser {
         throws IOException, IllegalVariableEvaluationException {
         RunResult result = preParsed != null ? preParsed : MAPPER.readValue(file, RunResult.class);
 
+        // One warning per distinct unknown status, not per node.
+        result.getResults()
+            .stream()
+            .filter(r -> r.getStatus() != null && !r.isKnownStatus())
+            .map(RunResult.Result::getStatus)
+            .distinct()
+            .forEach(status -> runContext.logger().warn("Unknown dbt node status '{}', treated as success", status));
+
         Map<String, ModelAsset> modelAssets = (manifest == null || !attachAssets) ? Map.of() : extractAssetNodes(manifest);
 
         // Emit one dynamic taskrun per dbt model (the UI timeline "bars"), attaching that model's
@@ -441,13 +449,12 @@ public abstract class ResultParser {
                 continue;
             }
 
-            State.Type state;
-            try {
-                state = result.state();
-            } catch (IllegalStateException e) {
-                // An unrecognised status must not drop the rest of the roll-up.
+            // Unknown statuses must not claim a test pass in asset metadata (null still tallies as FAILED).
+            if (result.getStatus() != null && !result.isKnownStatus()) {
                 continue;
             }
+
+            var state = result.state();
             if (state == State.Type.SKIPPED) {
                 continue;
             }

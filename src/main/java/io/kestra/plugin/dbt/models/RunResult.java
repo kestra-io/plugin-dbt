@@ -4,6 +4,7 @@ import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 
+import com.fasterxml.jackson.annotation.JsonIgnore;
 import com.fasterxml.jackson.annotation.JsonProperty;
 
 import io.kestra.core.models.flows.State;
@@ -47,22 +48,31 @@ public class RunResult {
         @JsonProperty("unique_id")
         String uniqueId;
 
-        public State.Type state() {
-            switch (this.status) {
-                case "error":
-                case "fail":
-                case "runtime_error":
-                    return State.Type.FAILED;
-                case "warn":
-                    return State.Type.WARNING;
-                case "skipped":
-                    return State.Type.SKIPPED;
-                case "success":
-                case "pass":
-                    return State.Type.SUCCESS;
-            }
+        // Single source of truth for known statuses; anything absent falls back to SUCCESS in state().
+        private static final Map<String, State.Type> STATUS_STATES = Map.ofEntries(
+            Map.entry("error", State.Type.FAILED),
+            Map.entry("fail", State.Type.FAILED),
+            Map.entry("runtime_error", State.Type.FAILED),
+            Map.entry("warn", State.Type.WARNING),
+            Map.entry("skipped", State.Type.SKIPPED),
+            Map.entry("success", State.Type.SUCCESS),
+            Map.entry("pass", State.Type.SUCCESS),
+            // Fusion v2.0 emits "run" for a successfully executed model
+            Map.entry("run", State.Type.SUCCESS),
+            // dbt state-aware orchestration marks up-to-date nodes as "reused"; SKIPPED would wrongly suggest an upstream failure
+            Map.entry("reused", State.Type.SUCCESS)
+        );
 
-            throw new IllegalStateException("No suitable status for '" + this.status + "'");
+        @JsonIgnore
+        public boolean isKnownStatus() {
+            return this.status != null && STATUS_STATES.containsKey(this.status);
+        }
+
+        public State.Type state() {
+            if (this.status == null)
+                return State.Type.FAILED;
+            // Unknown statuses fall back to SUCCESS; ResultParser warns about them.
+            return STATUS_STATES.getOrDefault(this.status, State.Type.SUCCESS);
         }
     }
 
