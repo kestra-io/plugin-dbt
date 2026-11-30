@@ -1172,7 +1172,7 @@ class ResultParserTest {
     void parseRunResult_withReusedAndUnknownStatus_shouldSucceedAndWarnOnce() throws Exception {
         var runContext = mockRunContext();
         var runResultsFile = runContext.workingDir().path(true).resolve("run_results.json");
-        String timing = "[{\"name\": \"execute\", \"started_at\": \"2024-01-01T00:00:00Z\", \"completed_at\": \"2024-01-01T00:00:01Z\"}]";
+        var timing = "[{\"name\": \"execute\", \"started_at\": \"2024-01-01T00:00:00Z\", \"completed_at\": \"2024-01-01T00:00:01Z\"}]";
         Files.writeString(runResultsFile, """
             {
               "metadata": {},
@@ -1186,7 +1186,7 @@ class ResultParserTest {
             }
             """.replace("TIMING", timing));
 
-        List<LogEntry> logs = new CopyOnWriteArrayList<>();
+        var logs = new CopyOnWriteArrayList<LogEntry>();
         logQueue.addListener(logs::add);
 
         ResultParser.parseRunResult(runContext, runResultsFile.toFile(), null);
@@ -1198,6 +1198,8 @@ class ResultParserTest {
         assertThat(states.stream().allMatch(s -> s == State.Type.SUCCESS), is(true));
 
         TestsUtils.awaitLog(logs, l -> l.getMessage() != null && l.getMessage().contains("Unknown dbt node status 'mystery'"));
+        // Logs are async: wait for a later model log so any duplicate WARN would already be in.
+        TestsUtils.awaitLog(logs, l -> "model.p.d".equals(l.getTaskId()));
         assertThat(
             List.copyOf(logs).stream()
                 .filter(l -> l.getMessage() != null && l.getMessage().contains("Unknown dbt node status"))

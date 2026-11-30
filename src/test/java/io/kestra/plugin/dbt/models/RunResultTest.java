@@ -5,9 +5,12 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 
 import io.kestra.core.models.flows.State;
+import io.kestra.core.serializers.JacksonMapper;
 
 import static org.hamcrest.MatcherAssert.assertThat;
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.is;
+import static org.hamcrest.Matchers.not;
 
 class RunResultTest {
     @Test
@@ -57,5 +60,12 @@ class RunResultTest {
 
         assertThat(result.state(), is(State.Type.FAILED));
         assertThat(result.isKnownStatus(), is(false));
+    }
+
+    @Test
+    void serialize_shouldNotExposeKnownStatus() throws Exception {
+        var result = RunResult.Result.builder().status("success").build();
+
+        assertThat(JacksonMapper.ofJson().writeValueAsString(result), not(containsString("knownStatus")));
     }
 }

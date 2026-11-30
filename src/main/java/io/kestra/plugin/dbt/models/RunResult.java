@@ -4,6 +4,7 @@ import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 
+import com.fasterxml.jackson.annotation.JsonIgnore;
 import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 import com.fasterxml.jackson.annotation.JsonProperty;
 
@@ -65,6 +66,7 @@ public class RunResult {
             Map.entry("reused", State.Type.SUCCESS)
         );
 
+        @JsonIgnore
         public boolean isKnownStatus() {
             return this.status != null && STATUS_STATES.containsKey(this.status);
         }
@@ -72,8 +74,7 @@ public class RunResult {
         public State.Type state() {
             if (this.status == null)
                 return State.Type.FAILED;
-            // Unknown statuses must not fail a run whose success is decided by the job status / exit code;
-            // ResultParser warns about them via isKnownStatus()
+            // Unknown statuses fall back to SUCCESS; ResultParser warns about them.
             return STATUS_STATES.getOrDefault(this.status, State.Type.SUCCESS);
         }
     }

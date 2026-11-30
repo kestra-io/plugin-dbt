@@ -509,7 +509,7 @@ public abstract class ResultParser {
                 continue;
             }
 
-            State.Type state = result.state();
+            var state = result.state();
             if (state == State.Type.SKIPPED) {
                 continue;
             }
