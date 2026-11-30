@@ -586,6 +586,54 @@ class ResultParserTest {
     }
 
     @Test
+    void parseManifestWithAssets_shouldNotCountATestWithAnUnknownStatus() throws Exception {
+        var runContext = mockRunContext();
+        var manifestFile = runContext.workingDir().path(true).resolve("manifest.json");
+        Files.writeString(manifestFile, """
+            {
+              "nodes": {
+                "model.analytics.stg_orders": {
+                  "resource_type": "model", "database": "analytics", "schema": "staging",
+                  "name": "stg_orders", "unique_id": "model.analytics.stg_orders"
+                },
+                "test.analytics.ok_stg_orders_id": {
+                  "resource_type": "test",
+                  "unique_id": "test.analytics.ok_stg_orders_id",
+                  "depends_on": {"nodes": ["model.analytics.stg_orders"]}
+                },
+                "test.analytics.odd_stg_orders_id": {
+                  "resource_type": "test",
+                  "unique_id": "test.analytics.odd_stg_orders_id",
+                  "depends_on": {"nodes": ["model.analytics.stg_orders"]}
+                }
+              },
+              "parent_map": {
+                "model.analytics.stg_orders": [],
+                "test.analytics.ok_stg_orders_id": ["model.analytics.stg_orders"],
+                "test.analytics.odd_stg_orders_id": ["model.analytics.stg_orders"]
+              }
+            }
+            """);
+
+        var runResultsFile = runContext.workingDir().path(true).resolve("run_results.json");
+        Files.writeString(runResultsFile, """
+            {
+              "results": [
+                {"status": "pass", "unique_id": "test.analytics.ok_stg_orders_id", "failures": 0, "adapter_response": {}, "timing": []},
+                {"status": "mystery", "unique_id": "test.analytics.odd_stg_orders_id", "failures": 0, "adapter_response": {}, "timing": []}
+              ]
+            }
+            """);
+
+        ResultParser.parseManifestWithAssets(runContext, manifestFile.toFile(), runResultsFile.toFile());
+
+        var stgOrders = findEmitWithOutput(runContext.assets().emitted(), "analytics.staging.stg_orders").outputs().getFirst();
+        assertThat(stgOrders.getMetadata().get("dbtTestStatus"), is("pass"));
+        assertThat(stgOrders.getMetadata().get("dbtTestsTotal"), is(1));
+        assertThat(stgOrders.getMetadata().get("dbtTestsFailed"), is(0));
+    }
+
+    @Test
     void parseManifestWithAssets_shouldRollUpAMultiTargetTestOntoEveryModelItTargets() throws Exception {
         var runContext = mockRunContext();
         var manifestFile = runContext.workingDir().path(true).resolve("manifest.json");

@@ -509,6 +509,11 @@ public abstract class ResultParser {
                 continue;
             }
 
+            // Unknown statuses must not claim a test pass in asset metadata (null still tallies as FAILED).
+            if (result.getStatus() != null && !result.isKnownStatus()) {
+                continue;
+            }
+
             var state = result.state();
             if (state == State.Type.SKIPPED) {
                 continue;
