@@ -20,6 +20,7 @@ import org.slf4j.event.Level;
 import io.kestra.core.junit.annotations.KestraTest;
 import io.kestra.core.models.executions.LogEntry;
 import io.kestra.core.models.executions.TaskRun;
+import io.kestra.core.models.flows.State;
 import io.kestra.core.models.property.Property;
 import io.kestra.core.queues.DispatchQueueInterface;
 import io.kestra.core.runners.AssetEmit;
@@ -847,7 +848,7 @@ class ResultParserTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"run", "compile", "docs"})
+    @ValueSource(strings = { "run", "compile", "docs" })
     void parseManifestWithAssets_shouldKeepTestMetadataWhenTheCommandRanNoTests(String which) throws Exception {
         var runContext = mockRunContext();
         var manifestFile = writeStgOrdersManifest(runContext);
@@ -1165,6 +1166,45 @@ class ResultParserTest {
         var uri = ResultParser.parseRunResult(runContext, runResultsFile.toFile(), null);
 
         assertThat(uri, is(notNullValue()));
+    }
+
+    @Test
+    void parseRunResult_withReusedAndUnknownStatus_shouldSucceedAndWarnOnce() throws Exception {
+        var runContext = mockRunContext();
+        var runResultsFile = runContext.workingDir().path(true).resolve("run_results.json");
+        String timing = "[{\"name\": \"execute\", \"started_at\": \"2024-01-01T00:00:00Z\", \"completed_at\": \"2024-01-01T00:00:01Z\"}]";
+        Files.writeString(runResultsFile, """
+            {
+              "metadata": {},
+              "results": [
+                {"status": "success", "unique_id": "model.p.a", "execution_time": 1.0, "adapter_response": {}, "timing": TIMING},
+                {"status": "reused", "unique_id": "model.p.b", "execution_time": 0.0, "adapter_response": {}, "timing": TIMING},
+                {"status": "mystery", "unique_id": "model.p.c", "execution_time": 1.0, "adapter_response": {}, "timing": TIMING},
+                {"status": "mystery", "unique_id": "model.p.d", "execution_time": 1.0, "adapter_response": {}, "timing": TIMING}
+              ],
+              "elapsed_time": 2.0
+            }
+            """.replace("TIMING", timing));
+
+        List<LogEntry> logs = new CopyOnWriteArrayList<>();
+        logQueue.addListener(logs::add);
+
+        ResultParser.parseRunResult(runContext, runResultsFile.toFile(), null);
+
+        var states = runContext.dynamicWorkerResults().stream()
+            .map(r -> r.getTaskRun().getState().getCurrent())
+            .toList();
+        assertThat(states, hasSize(4));
+        assertThat(states.stream().allMatch(s -> s == State.Type.SUCCESS), is(true));
+
+        TestsUtils.awaitLog(logs, l -> l.getMessage() != null && l.getMessage().contains("Unknown dbt node status 'mystery'"));
+        assertThat(
+            List.copyOf(logs).stream()
+                .filter(l -> l.getMessage() != null && l.getMessage().contains("Unknown dbt node status"))
+                .filter(l -> l.getLevel() == Level.WARN)
+                .count(),
+            is(1L)
+        );
     }
 
     @Test
