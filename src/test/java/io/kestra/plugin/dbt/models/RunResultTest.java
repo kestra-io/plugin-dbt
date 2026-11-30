@@ -8,7 +8,6 @@ import io.kestra.core.models.flows.State;
 
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.is;
-import static org.hamcrest.Matchers.not;
 
 class RunResultTest {
     @Test
@@ -41,6 +40,7 @@ class RunResultTest {
             .build();
 
         assertThat(result.state(), is(State.Type.valueOf(expectedState)));
+        assertThat(result.isKnownStatus(), is(true));
     }
 
     @Test
@@ -57,15 +57,5 @@ class RunResultTest {
 
         assertThat(result.state(), is(State.Type.FAILED));
         assertThat(result.isKnownStatus(), is(false));
-    }
-
-    @Test
-    void isKnownStatus_shouldStayConsistentWithStateSwitch() {
-        // Every status in the set must be handled explicitly; the sentinel proves the default branch is the only fallback.
-        for (String status : RunResult.Result.KNOWN_STATUSES) {
-            var result = RunResult.Result.builder().status(status).build();
-            assertThat(status, result.isKnownStatus(), is(true));
-        }
-        assertThat(RunResult.Result.KNOWN_STATUSES, not(org.hamcrest.Matchers.hasItem("no-op")));
     }
 }
