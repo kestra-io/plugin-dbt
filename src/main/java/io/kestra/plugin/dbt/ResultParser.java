@@ -16,7 +16,6 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import io.kestra.core.exceptions.IllegalVariableEvaluationException;
 import io.kestra.core.models.assets.Asset;
 import io.kestra.core.models.assets.AssetIdentifier;
-import io.kestra.core.models.assets.AssetsInOut;
 import io.kestra.core.models.assets.Custom;
 import io.kestra.core.models.executions.TaskRun;
 import io.kestra.core.models.executions.TaskRunAttempt;
@@ -297,7 +296,7 @@ public abstract class ResultParser {
                     .filter(Objects::nonNull)
                     .forEach(runContext::metric);
 
-                AssetsInOut assets = assetsFor(r.getUniqueId(), modelAssets);
+                AssetEmit assets = assetsFor(r.getUniqueId(), modelAssets);
                 TaskRun.TaskRunBuilder taskRunBuilder = TaskRun.builder()
                     .id(IdUtils.create())
                     .namespace(runContext.render("{{ flow.namespace }}"))
@@ -313,15 +312,16 @@ public abstract class ResultParser {
                                 .build()
                         )
                     );
+                TaskRun modelTaskRun = taskRunBuilder.build();
                 if (assets != null) {
-                    taskRunBuilder.assetEmits(List.of(assets));
+                    emitForModelTaskRun(runContext, modelTaskRun, assets);
                 }
 
                 // Register the dynamic taskrun together with its log lines in one call: the run
                 // context builds the LogEntry, forcing execution/tenant/namespace/flow from itself,
                 // fixing the attempt to 0 and masking secrets (the plugin never builds a LogEntry).
                 runContext.dynamicWorkerResult(
-                    WorkerTaskResult.builder().taskRun(taskRunBuilder.build()).build(),
+                    WorkerTaskResult.builder().taskRun(modelTaskRun).build(),
                     modelLogs(r)
                 );
             }));
@@ -360,7 +360,23 @@ public abstract class ResultParser {
         return logs;
     }
 
-    private static AssetsInOut assetsFor(String uniqueId, Map<String, ModelAsset> modelAssets) {
+    /**
+     * Kestra 2.1 no longer carries assets on the TaskRun itself: they are emitted on behalf of the dynamic taskrun
+     * and only sent once the attempt ends, so the lineage still belongs to the model's own bar.
+     */
+    private static void emitForModelTaskRun(RunContext runContext, TaskRun modelTaskRun, AssetEmit assets)
+        throws IllegalVariableEvaluationException {
+        try {
+            runContext.assets().emitFor(modelTaskRun, assets);
+        } catch (UnsupportedOperationException e) {
+            runContext.logger().debug("Asset emission is not supported in this edition, skipping.");
+        } catch (QueueException e) {
+            // Lineage is metadata: one failed model must not fail the task or drop the other models.
+            runContext.logger().warn("Unable to emit dbt assets for '{}'", modelTaskRun.getTaskId(), e);
+        }
+    }
+
+    private static AssetEmit assetsFor(String uniqueId, Map<String, ModelAsset> modelAssets) {
         if (uniqueId == null) {
             return null;
         }
@@ -374,7 +390,7 @@ public abstract class ResultParser {
         List<AssetIdentifier> inputs = inputIdentifiers(modelAsset, modelAssets);
         List<Asset> outputs = List.of(selfAsset(modelAsset));
 
-        return new AssetsInOut(inputs, outputs);
+        return new AssetEmit(inputs, outputs);
     }
 
     /** @return false if any asset failed to emit, so the caller never records a partial emit as complete. */

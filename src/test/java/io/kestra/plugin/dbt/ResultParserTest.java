@@ -12,6 +12,7 @@ import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.stream.Collectors;
 
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -24,6 +25,7 @@ import io.kestra.core.models.flows.State;
 import io.kestra.core.models.property.Property;
 import io.kestra.core.queues.DispatchQueueInterface;
 import io.kestra.core.runners.AssetEmit;
+import io.kestra.core.runners.DefaultRunContext;
 import io.kestra.core.runners.RunContext;
 import io.kestra.core.runners.RunContextFactory;
 import io.kestra.core.runners.WorkerTaskResult;
@@ -41,6 +43,14 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 class ResultParserTest {
     @Inject
     private RunContextFactory runContextFactory;
+
+    @Inject
+    private TestAssetManagerFactory assetManagerFactory;
+
+    @BeforeEach
+    void resetEmittedAssets() {
+        assetManagerFactory.clear();
+    }
 
     @Inject
     private DispatchQueueInterface<LogEntry> logQueue;
@@ -1130,17 +1140,21 @@ class ResultParserTest {
         // the model's dynamic taskrun carries {source} -> {the model itself}
         TaskRun modelTaskRun = byTaskId.get("model.analytics.stg_orders");
         assertThat(modelTaskRun, is(notNullValue()));
-        assertThat(modelTaskRun.getAssetEmits(), hasSize(1));
-        var modelBundle = modelTaskRun.getAssetEmits().getFirst();
-        assertThat(modelBundle.getOutputs(), hasSize(1));
-        assertThat(modelBundle.getOutputs().getFirst().getId(), is("analytics.staging.stg_orders"));
-        assertThat(modelBundle.getInputs(), hasSize(1));
-        assertThat(modelBundle.getInputs().getFirst().id(), is("analytics.raw.orders"));
+        // assets are emitted on behalf of the dynamic taskrun, and only sent once the attempt ends
+        ((DefaultRunContext) runContext).emitAssetsOfDynamicTaskRuns();
+        var emittedFor = assetManagerFactory.allEmittedFor();
+        assertThat(emittedFor, hasSize(1));
+        assertThat(emittedFor.getFirst().taskRun().getId(), is(modelTaskRun.getId()));
+        var modelBundle = emittedFor.getFirst().assetEmit();
+        assertThat(modelBundle.outputs(), hasSize(1));
+        assertThat(modelBundle.outputs().getFirst().getId(), is("analytics.staging.stg_orders"));
+        assertThat(modelBundle.inputs(), hasSize(1));
+        assertThat(modelBundle.inputs().getFirst().id(), is("analytics.raw.orders"));
 
         // the source-freshness taskrun must NOT claim it produced the source table
         TaskRun sourceTaskRun = byTaskId.get("source.analytics.raw.orders");
         assertThat(sourceTaskRun, is(notNullValue()));
-        assertThat(sourceTaskRun.getAssetEmits(), is(nullValue()));
+        assertThat(emittedFor.stream().noneMatch(e -> e.taskRun().getId().equals(sourceTaskRun.getId())), is(true));
     }
 
     private static boolean isModelLog(LogEntry log, Set<String> modelTaskRunIds, String messagePart) {
@@ -1500,7 +1514,8 @@ class ResultParserTest {
 
         ResultParser.parseRunResult(runContext, runResultsFile.toFile(), manifest);
 
-        var output = runContext.dynamicWorkerResults().getFirst().getTaskRun().getAssetEmits().getFirst().getOutputs().getFirst();
+        ((DefaultRunContext) runContext).emitAssetsOfDynamicTaskRuns();
+        var output = assetManagerFactory.allEmittedFor().getFirst().assetEmit().outputs().getFirst();
         assertThat(output.getMetadata().get("dbtResourceType"), is("model"));
     }
 
