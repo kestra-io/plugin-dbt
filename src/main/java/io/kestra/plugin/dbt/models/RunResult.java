@@ -56,12 +56,16 @@ public class RunResult {
             Map.entry("error", State.Type.FAILED),
             Map.entry("fail", State.Type.FAILED),
             Map.entry("runtime_error", State.Type.FAILED),
+            // dbt writes "runtime error" with a space (NodeStatus.RuntimeErr)
+            Map.entry("runtime error", State.Type.FAILED),
             Map.entry("warn", State.Type.WARNING),
             Map.entry("skipped", State.Type.SKIPPED),
             Map.entry("success", State.Type.SUCCESS),
             Map.entry("pass", State.Type.SUCCESS),
             // Fusion v2.0 emits "run" for a successfully executed model
             Map.entry("run", State.Type.SUCCESS),
+            // dbt build reports nodes with nothing to run, such as exposures, as "no-op"
+            Map.entry("no-op", State.Type.SUCCESS),
             // dbt state-aware orchestration marks up-to-date nodes as "reused"; SKIPPED would wrongly suggest an upstream failure
             Map.entry("reused", State.Type.SUCCESS)
         );
