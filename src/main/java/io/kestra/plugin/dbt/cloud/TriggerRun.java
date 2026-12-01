@@ -25,9 +25,11 @@ import io.kestra.core.models.annotations.PluginProperty;
 import io.kestra.core.models.executions.metrics.Counter;
 import io.kestra.core.models.property.Property;
 import io.kestra.core.models.tasks.RunnableTask;
+import io.kestra.core.models.tasks.RunnableTaskException;
 import io.kestra.core.models.tasks.retrys.Constant;
 import io.kestra.core.runners.RunContext;
 import io.kestra.core.utils.RetryUtils;
+import io.kestra.plugin.dbt.ModelGraph;
 import io.kestra.plugin.dbt.cloud.models.JobStatus;
 import io.kestra.plugin.dbt.cloud.models.Run;
 import io.kestra.plugin.dbt.cloud.models.RunListResponse;
@@ -241,6 +243,8 @@ public class TriggerRun extends AbstractDbtCloud implements RunnableTask<Trigger
     @Override
     public TriggerRun.Output run(RunContext runContext) throws Exception {
         Logger logger = runContext.logger();
+        // Rendered before the job is triggered, so a bad template never leaves a dbt Cloud run behind.
+        var rOutputCompiledSql = runContext.render(this.getOutputCompiledSql()).as(Boolean.class).orElse(false);
 
         boolean reattachEnabled = Boolean.TRUE.equals(runContext.render(this.reattach).as(Boolean.class).orElse(Boolean.FALSE));
 
@@ -251,7 +255,7 @@ public class TriggerRun extends AbstractDbtCloud implements RunnableTask<Trigger
                 "Resuming run {} (status {}) this taskrun triggered before it was interrupted instead of triggering a new one",
                 resumed.get().getId(), resumed.get().getStatus()
             );
-            return this.waitOrReturn(runContext, resumed.get().getId());
+            return this.waitOrReturn(runContext, resumed.get().getId(), rOutputCompiledSql);
         }
 
         // Baseline id of the newest tagged run seen before the POST below, used by the ambiguous-failure
@@ -264,7 +268,7 @@ public class TriggerRun extends AbstractDbtCloud implements RunnableTask<Trigger
                     "Reattached to run {} (status {}) already started by this taskrun instead of triggering a new one",
                     lookup.adoptableRun().getId(), lookup.adoptableRun().getStatus()
                 );
-                return this.waitOrReturn(runContext, lookup.adoptableRun().getId());
+                return this.waitOrReturn(runContext, lookup.adoptableRun().getId(), rOutputCompiledSql);
             }
             baseline = lookup.baseline();
         }
@@ -331,7 +335,7 @@ public class TriggerRun extends AbstractDbtCloud implements RunnableTask<Trigger
                         "Trigger call failed ({}) but dbt Cloud already has a matching run {} (status {}); adopting it instead of failing",
                         e.getMessage(), adoptedRun.getId(), adoptedRun.getStatus()
                     );
-                    return this.waitOrReturn(runContext, adoptedRun.getId());
+                    return this.waitOrReturn(runContext, adoptedRun.getId(), rOutputCompiledSql);
                 }
             }
             throw e;
@@ -344,7 +348,7 @@ public class TriggerRun extends AbstractDbtCloud implements RunnableTask<Trigger
 
         logger.info("Job status {} with response: {}", triggerResponse.getStatus(), triggerRunResponse);
 
-        return this.waitOrReturn(runContext, triggerRunResponse.getData().getId());
+        return this.waitOrReturn(runContext, triggerRunResponse.getData().getId(), rOutputCompiledSql);
     }
 
     // Page size for the run-list lookup, newest first (order_by=-id).
@@ -583,7 +587,7 @@ public class TriggerRun extends AbstractDbtCloud implements RunnableTask<Trigger
         }
     }
 
-    private Output waitOrReturn(RunContext runContext, Long runId) throws Exception {
+    private Output waitOrReturn(RunContext runContext, Long runId, boolean rOutputCompiledSql) throws Exception {
         writeCheckpoint(runContext, runId);
         killable.set(() -> this.cancelRun(runContext, runId));
         // A kill that landed before the run id was known: cancel now, getAndSet keeps it to one cancel.
@@ -607,19 +611,30 @@ public class TriggerRun extends AbstractDbtCloud implements RunnableTask<Trigger
             .pollFrequency(getPollFrequency())
             .maxDuration(getMaxDuration())
             .parseRunResults(getParseRunResults())
+            .outputCompiledSql(Property.ofValue(rOutputCompiledSql))
             .build();
 
-        CheckStatus.Output runOutput;
         try {
-            runOutput = checkStatusJob.run(runContext);
+            return output(runId, checkStatusJob.run(runContext));
+        } catch (RunnableTaskException e) {
+            if (!(e.getOutput() instanceof CheckStatus.Output checkStatus)) {
+                throw e;
+            }
+            // Rethrown with this task's own outputs, so a failed run keeps its graph on the TriggerRun task run.
+            throw new RunnableTaskException(e.getMessage(), e, output(runId, checkStatus));
         } finally {
             killable.set(null);
         }
+    }
 
+    private static Output output(Long runId, CheckStatus.Output checkStatus) {
         return Output.builder()
             .runId(runId)
-            .runResults(runOutput.getRunResults())
-            .manifest(runOutput.getManifest())
+            .runResults(checkStatus.getRunResults())
+            .manifest(checkStatus.getManifest())
+            .graph(checkStatus.getGraph())
+            .graphSummary(checkStatus.getGraphSummary())
+            .compiledSqlEnabled(checkStatus.getCompiledSqlEnabled())
             .build();
     }
 
@@ -643,5 +658,18 @@ public class TriggerRun extends AbstractDbtCloud implements RunnableTask<Trigger
             description = "Internal storage URI for `manifest.json`, when available."
         )
         private URI manifest;
+
+        @Schema(
+            title = "Model dependency graph",
+            description = """
+                Internal storage URI of `graph.json`: models, seeds, snapshots and sources with their run status and execution time, and the edges between them. Absent when the manifest could not be read."""
+        )
+        private URI graph;
+
+        @Schema(title = "Counts of the model dependency graph")
+        private ModelGraph.Summary graphSummary;
+
+        @Schema(title = "Whether the compiled SQL of this run's models can be shown, from `outputCompiledSql`")
+        private Boolean compiledSqlEnabled;
     }
 }

@@ -85,6 +85,15 @@ public abstract class AbstractDbtCloud extends Task {
     Property<String> token;
 
     @Schema(
+        title = "Serve compiled SQL",
+        description = """
+            When true, the Show details drawer and the Artifacts tab show each model's compiled SQL, read on demand from the stored `manifest.json`. Off by default because compiled SQL can embed literal `--vars` values. This only controls the display: `manifest.json` itself stays downloadable from the task outputs."""
+    )
+    @Builder.Default
+    @PluginProperty(group = "advanced")
+    Property<Boolean> outputCompiledSql = Property.ofValue(false);
+
+    @Schema(
         title = "The HTTP client configuration",
         description = "Set `options.retry` to customize the retry policy of every call to dbt Cloud. When " +
             "`options.retry` is left unset, an `Exponential` policy built from the deprecated `maxRetries` " +
