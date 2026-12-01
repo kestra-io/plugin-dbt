@@ -334,7 +334,7 @@ public abstract class ResultParser {
                         )
                     )
                     .build();
-                if (assets != null && isBuilt(runContext, r)) {
+                if (assets != null && isBuilt(r)) {
                     emitFor(runContext, modelTaskRun, assets);
                 }
 
@@ -489,18 +489,13 @@ public abstract class ResultParser {
         }
 
         return runResult.getResults().stream()
-            .filter(result -> result.getUniqueId() != null && !isBuilt(runContext, result))
+            .filter(result -> result.getUniqueId() != null && !isBuilt(result))
             .map(RunResult.Result::getUniqueId)
             .collect(Collectors.toSet());
     }
 
-    private static boolean isBuilt(RunContext runContext, RunResult.Result result) {
-        try {
-            return BUILT_STATES.contains(result.state());
-        } catch (IllegalStateException e) {
-            runContext.logger().debug("Unknown dbt status '{}' for '{}', treating the node as built.", result.getStatus(), result.getUniqueId());
-            return true;
-        }
+    private static boolean isBuilt(RunResult.Result result) {
+        return BUILT_STATES.contains(result.state());
     }
 
     // Nodes this invocation selected and could have tested. Only these may have stale test metadata cleared:
