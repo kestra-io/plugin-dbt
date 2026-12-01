@@ -1224,6 +1224,7 @@ class ResultParserTest {
         // 2.0 has no Flux to drain, so wait for each line asserted below before snapshotting.
         TestsUtils.awaitLog(logs, l -> isModelLog(l, modelTaskRunIds, "success"));
         TestsUtils.awaitLog(logs, l -> isModelLog(l, modelTaskRunIds, "Database Error"));
+        TestsUtils.awaitLog(logs, l -> isModelLog(l, modelTaskRunIds, "1 failure"));
 
         List<LogEntry> modelLogs = List.copyOf(logs).stream()
             .filter(l -> l.getTaskRunId() != null && modelTaskRunIds.contains(l.getTaskRunId()))
