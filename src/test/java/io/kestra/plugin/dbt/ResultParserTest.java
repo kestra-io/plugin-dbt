@@ -20,9 +20,11 @@ import org.slf4j.event.Level;
 import io.kestra.core.junit.annotations.KestraTest;
 import io.kestra.core.models.executions.LogEntry;
 import io.kestra.core.models.executions.TaskRun;
+import io.kestra.core.models.flows.State;
 import io.kestra.core.models.property.Property;
 import io.kestra.core.queues.DispatchQueueInterface;
 import io.kestra.core.runners.AssetEmit;
+import io.kestra.core.runners.DefaultRunContext;
 import io.kestra.core.runners.RunContext;
 import io.kestra.core.runners.RunContextFactory;
 import io.kestra.core.runners.WorkerTaskResult;
@@ -40,6 +42,9 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 class ResultParserTest {
     @Inject
     private RunContextFactory runContextFactory;
+
+    @Inject
+    private TestAssetManagerFactory assetManagerFactory;
 
     @Inject
     private DispatchQueueInterface<LogEntry> logQueue;
@@ -585,6 +590,54 @@ class ResultParserTest {
     }
 
     @Test
+    void parseManifestWithAssets_shouldNotCountATestWithAnUnknownStatus() throws Exception {
+        var runContext = mockRunContext();
+        var manifestFile = runContext.workingDir().path(true).resolve("manifest.json");
+        Files.writeString(manifestFile, """
+            {
+              "nodes": {
+                "model.analytics.stg_orders": {
+                  "resource_type": "model", "database": "analytics", "schema": "staging",
+                  "name": "stg_orders", "unique_id": "model.analytics.stg_orders"
+                },
+                "test.analytics.ok_stg_orders_id": {
+                  "resource_type": "test",
+                  "unique_id": "test.analytics.ok_stg_orders_id",
+                  "depends_on": {"nodes": ["model.analytics.stg_orders"]}
+                },
+                "test.analytics.odd_stg_orders_id": {
+                  "resource_type": "test",
+                  "unique_id": "test.analytics.odd_stg_orders_id",
+                  "depends_on": {"nodes": ["model.analytics.stg_orders"]}
+                }
+              },
+              "parent_map": {
+                "model.analytics.stg_orders": [],
+                "test.analytics.ok_stg_orders_id": ["model.analytics.stg_orders"],
+                "test.analytics.odd_stg_orders_id": ["model.analytics.stg_orders"]
+              }
+            }
+            """);
+
+        var runResultsFile = runContext.workingDir().path(true).resolve("run_results.json");
+        Files.writeString(runResultsFile, """
+            {
+              "results": [
+                {"status": "pass", "unique_id": "test.analytics.ok_stg_orders_id", "failures": 0, "adapter_response": {}, "timing": []},
+                {"status": "mystery", "unique_id": "test.analytics.odd_stg_orders_id", "failures": 0, "adapter_response": {}, "timing": []}
+              ]
+            }
+            """);
+
+        ResultParser.parseManifestWithAssets(runContext, manifestFile.toFile(), runResultsFile.toFile());
+
+        var stgOrders = findEmitWithOutput(runContext.assets().emitted(), "analytics.staging.stg_orders").outputs().getFirst();
+        assertThat(stgOrders.getMetadata().get("dbtTestStatus"), is("pass"));
+        assertThat(stgOrders.getMetadata().get("dbtTestsTotal"), is(1));
+        assertThat(stgOrders.getMetadata().get("dbtTestsFailed"), is(0));
+    }
+
+    @Test
     void parseManifestWithAssets_shouldRollUpAMultiTargetTestOntoEveryModelItTargets() throws Exception {
         var runContext = mockRunContext();
         var manifestFile = runContext.workingDir().path(true).resolve("manifest.json");
@@ -692,7 +745,7 @@ class ResultParserTest {
     void parseManifestWithAssets_shouldAttachNoTestStatusWhenEveryTestWasSkipped() throws Exception {
         var runContext = mockRunContext();
         var manifestFile = runContext.workingDir().path(true).resolve("manifest.json");
-        // dbt skips tests downstream of a failed node during `dbt build`; a skip must not read as a pass.
+        // dbt skips a relationships test during `dbt build` when its other parent failed; a skip must not read as a pass.
         Files.writeString(manifestFile, """
             {
               "nodes": {
@@ -718,7 +771,7 @@ class ResultParserTest {
             {
               "args": {"which": "build"},
               "results": [
-                {"status": "error", "unique_id": "model.analytics.stg_orders", "adapter_response": {}, "timing": []},
+                {"status": "success", "unique_id": "model.analytics.stg_orders", "adapter_response": {}, "timing": []},
                 {"status": "skipped", "unique_id": "test.analytics.skipped_stg_orders_id", "failures": null, "adapter_response": {}, "timing": []}
               ]
             }
@@ -878,28 +931,194 @@ class ResultParserTest {
         assertThat(stgOrders.getMetadata(), not(hasKey("dbtTestStatus")));
     }
 
-    private static Path writeStgOrdersManifest(RunContext runContext) throws IOException {
+    @Test
+    void parseManifestWithAssets_shouldEmitOnlyTheModelsTheBuildBuilt() throws Exception {
+        var runContext = mockRunContext();
         var manifestFile = runContext.workingDir().path(true).resolve("manifest.json");
         Files.writeString(manifestFile, """
             {
               "nodes": {
-                "model.analytics.stg_orders": {
-                  "resource_type": "model", "database": "analytics", "schema": "staging",
-                  "name": "stg_orders", "unique_id": "model.analytics.stg_orders"
+                "model.analytics.built": {
+                  "resource_type": "model", "database": "analytics", "schema": "marts",
+                  "name": "built", "unique_id": "model.analytics.built"
+                },
+                "model.analytics.failed": {
+                  "resource_type": "model", "database": "analytics", "schema": "marts",
+                  "name": "failed", "unique_id": "model.analytics.failed"
+                },
+                "model.analytics.skipped": {
+                  "resource_type": "model", "database": "analytics", "schema": "marts",
+                  "name": "skipped", "unique_id": "model.analytics.skipped"
+                },
+                "model.analytics.unselected": {
+                  "resource_type": "model", "database": "analytics", "schema": "marts",
+                  "name": "unselected", "unique_id": "model.analytics.unselected"
+                },
+                "model.analytics.downstream": {
+                  "resource_type": "model", "database": "analytics", "schema": "marts",
+                  "name": "downstream", "unique_id": "model.analytics.downstream"
                 }
               },
               "parent_map": {
-                "model.analytics.stg_orders": []
+                "model.analytics.built": [],
+                "model.analytics.failed": [],
+                "model.analytics.skipped": ["model.analytics.failed"],
+                "model.analytics.unselected": [],
+                "model.analytics.downstream": ["model.analytics.failed"]
               }
             }
             """);
-        return manifestFile;
+        var runResultsFile = runContext.workingDir().path(true).resolve("run_results.json");
+        Files.writeString(runResultsFile, """
+            {
+              "args": {"which": "build"},
+              "results": [
+                {"status": "success", "unique_id": "model.analytics.built", "adapter_response": {}, "timing": []},
+                {"status": "error", "unique_id": "model.analytics.failed", "adapter_response": {}, "timing": []},
+                {"status": "skipped", "unique_id": "model.analytics.skipped", "adapter_response": {}, "timing": []},
+                {"status": "skipped", "unique_id": "model.analytics.downstream", "adapter_response": {}, "timing": []}
+              ]
+            }
+            """);
+
+        ResultParser.parseManifestWithAssets(runContext, manifestFile.toFile(), runResultsFile.toFile());
+
+        assertThat(emittedOutputIds(runContext), containsInAnyOrder("analytics.marts.built", "analytics.marts.unselected"));
     }
 
-    private static void assertClearedTestMetadata(Map<String, Object> metadata) {
-        assertThat(metadata, hasEntry(is("dbtTestStatus"), nullValue()));
-        assertThat(metadata, hasEntry(is("dbtTestsTotal"), nullValue()));
-        assertThat(metadata, hasEntry(is("dbtTestsFailed"), nullValue()));
+    @Test
+    void parseManifestWithAssets_shouldKeepAParentTheBuildDidNotSelectAsTheInputOfABuiltModel() throws Exception {
+        var runContext = mockRunContext();
+        var manifestFile = runContext.workingDir().path(true).resolve("manifest.json");
+        Files.writeString(manifestFile, """
+            {
+              "nodes": {
+                "model.analytics.parent": {
+                  "resource_type": "model", "database": "analytics", "schema": "marts",
+                  "name": "parent", "unique_id": "model.analytics.parent"
+                },
+                "model.analytics.child": {
+                  "resource_type": "model", "database": "analytics", "schema": "marts",
+                  "name": "child", "unique_id": "model.analytics.child"
+                }
+              },
+              "parent_map": {
+                "model.analytics.parent": [],
+                "model.analytics.child": ["model.analytics.parent"]
+              }
+            }
+            """);
+        var runResultsFile = writeRunResults(runContext, "build", "model.analytics.child", "success");
+
+        ResultParser.parseManifestWithAssets(runContext, manifestFile.toFile(), runResultsFile.toFile());
+
+        assertThat(findEmitWithOutput(runContext.assets().emitted(), "analytics.marts.child").inputs().getFirst().id(), is("analytics.marts.parent"));
+    }
+
+    @Test
+    void parseManifestWithAssets_shouldNotEmitAnErroredModelWhenRunResultsParsingIsDisabled() throws Exception {
+        var runContext = mockRunContext();
+        var manifestFile = writeStgOrdersManifest(runContext);
+        var runResultsFile = writeRunResults(runContext, "build", "model.analytics.stg_orders", "error");
+
+        ResultParser.parseManifestWithAssets(runContext, manifestFile.toFile(), runResultsFile.toFile(), false);
+
+        assertThat(emittedOutputIds(runContext), empty());
+    }
+
+    @Test
+    void parseManifestWithAssets_shouldNotAttachTestMetadataWhenRunResultsParsingIsDisabled() throws Exception {
+        var runContext = mockRunContext();
+        var manifestFile = writeStgOrdersManifest(runContext);
+        var runResultsFile = writeRunResults(runContext, "build", "model.analytics.stg_orders", "success");
+
+        var result = ResultParser.parseManifestWithAssets(runContext, manifestFile.toFile(), runResultsFile.toFile(), false);
+
+        assertThat(result.runResult(), is(nullValue()));
+        var stgOrders = findEmitWithOutput(runContext.assets().emitted(), "analytics.staging.stg_orders").outputs().getFirst();
+        assertThat(stgOrders.getMetadata(), not(hasKey("dbtTestStatus")));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"success", "pass", "run", "warn", "partial success", "reused", "a-status-dbt-added-later"})
+    void parseManifestWithAssets_shouldEmitAModelWhoseStatusIsNotAFailure(String status) throws Exception {
+        var runContext = mockRunContext();
+        var manifestFile = writeStgOrdersManifest(runContext);
+        var runResultsFile = writeRunResults(runContext, "run", "model.analytics.stg_orders", status);
+
+        ResultParser.parseManifestWithAssets(runContext, manifestFile.toFile(), runResultsFile.toFile());
+
+        assertThat(emittedOutputIds(runContext), contains("analytics.staging.stg_orders"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"error", "fail", "runtime error", "runtime_error", "skipped", "no-op"})
+    void parseManifestWithAssets_shouldNotEmitAModelThatWasNotBuilt(String status) throws Exception {
+        var runContext = mockRunContext();
+        var manifestFile = writeStgOrdersManifest(runContext);
+        var runResultsFile = writeRunResults(runContext, "run", "model.analytics.stg_orders", status);
+
+        ResultParser.parseManifestWithAssets(runContext, manifestFile.toFile(), runResultsFile.toFile());
+
+        assertThat(emittedOutputIds(runContext), empty());
+    }
+
+    @Test
+    void parseManifestWithAssets_shouldNotEmitAModelWithoutAStatus() throws Exception {
+        var runContext = mockRunContext();
+        var manifestFile = writeStgOrdersManifest(runContext);
+        var runResultsFile = runContext.workingDir().path(true).resolve("run_results.json");
+        Files.writeString(runResultsFile, """
+            {"args": {"which": "run"}, "results": [{"unique_id": "model.analytics.stg_orders", "adapter_response": {}, "timing": []}]}
+            """);
+
+        ResultParser.parseManifestWithAssets(runContext, manifestFile.toFile(), runResultsFile.toFile());
+
+        assertThat(emittedOutputIds(runContext), empty());
+    }
+
+    @Test
+    void parseManifestWithAssets_shouldNotEmitAnErroredSeedOrSnapshot() throws Exception {
+        var runContext = mockRunContext();
+        var manifestFile = runContext.workingDir().path(true).resolve("manifest.json");
+        Files.writeString(manifestFile, """
+            {
+              "nodes": {
+                "seed.analytics.raw_countries": {
+                  "resource_type": "seed", "database": "analytics", "schema": "raw",
+                  "name": "raw_countries", "unique_id": "seed.analytics.raw_countries"
+                },
+                "snapshot.analytics.orders_snapshot": {
+                  "resource_type": "snapshot", "database": "analytics", "schema": "snapshots",
+                  "name": "orders_snapshot", "unique_id": "snapshot.analytics.orders_snapshot"
+                },
+                "seed.analytics.raw_orders": {
+                  "resource_type": "seed", "database": "analytics", "schema": "raw",
+                  "name": "raw_orders", "unique_id": "seed.analytics.raw_orders"
+                }
+              },
+              "parent_map": {
+                "seed.analytics.raw_countries": [],
+                "snapshot.analytics.orders_snapshot": [],
+                "seed.analytics.raw_orders": []
+              }
+            }
+            """);
+        var runResultsFile = runContext.workingDir().path(true).resolve("run_results.json");
+        Files.writeString(runResultsFile, """
+            {
+              "args": {"which": "build"},
+              "results": [
+                {"status": "error", "unique_id": "seed.analytics.raw_countries", "adapter_response": {}, "timing": []},
+                {"status": "error", "unique_id": "snapshot.analytics.orders_snapshot", "adapter_response": {}, "timing": []},
+                {"status": "success", "unique_id": "seed.analytics.raw_orders", "adapter_response": {}, "timing": []}
+              ]
+            }
+            """);
+
+        ResultParser.parseManifestWithAssets(runContext, manifestFile.toFile(), runResultsFile.toFile());
+
+        assertThat(emittedOutputIds(runContext), contains("analytics.raw.raw_orders"));
     }
 
     @Test
@@ -1081,17 +1300,68 @@ class ResultParserTest {
         // the model's dynamic taskrun carries {source} -> {the model itself}
         TaskRun modelTaskRun = byTaskId.get("model.analytics.stg_orders");
         assertThat(modelTaskRun, is(notNullValue()));
-        assertThat(modelTaskRun.getAssetEmits(), hasSize(1));
-        var modelBundle = modelTaskRun.getAssetEmits().getFirst();
-        assertThat(modelBundle.getOutputs(), hasSize(1));
-        assertThat(modelBundle.getOutputs().getFirst().getId(), is("analytics.staging.stg_orders"));
-        assertThat(modelBundle.getInputs(), hasSize(1));
-        assertThat(modelBundle.getInputs().getFirst().id(), is("analytics.raw.orders"));
+        List<AssetEmit> modelEmits = emittedFor(runContext, modelTaskRun);
+        assertThat(modelEmits, hasSize(1));
+        var modelBundle = modelEmits.getFirst();
+        assertThat(modelBundle.outputs(), hasSize(1));
+        assertThat(modelBundle.outputs().getFirst().getId(), is("analytics.staging.stg_orders"));
+        assertThat(modelBundle.inputs(), hasSize(1));
+        assertThat(modelBundle.inputs().getFirst().id(), is("analytics.raw.orders"));
 
         // the source-freshness taskrun must NOT claim it produced the source table
         TaskRun sourceTaskRun = byTaskId.get("source.analytics.raw.orders");
         assertThat(sourceTaskRun, is(notNullValue()));
-        assertThat(sourceTaskRun.getAssetEmits(), is(nullValue()));
+        assertThat(emittedFor(runContext, sourceTaskRun), is(empty()));
+    }
+
+    @Test
+    void parseRunResult_shouldEmitOnlyForTheTaskRunsOfTheModelsTheBuildBuilt() throws Exception {
+        var runContext = mockRunContext();
+        var manifestFile = runContext.workingDir().path(true).resolve("manifest.json");
+        Files.writeString(manifestFile, """
+            {
+              "nodes": {
+                "model.analytics.built": {
+                  "resource_type": "model", "database": "analytics", "schema": "marts",
+                  "name": "built", "unique_id": "model.analytics.built"
+                },
+                "model.analytics.failed": {
+                  "resource_type": "model", "database": "analytics", "schema": "marts",
+                  "name": "failed", "unique_id": "model.analytics.failed"
+                },
+                "model.analytics.skipped": {
+                  "resource_type": "model", "database": "analytics", "schema": "marts",
+                  "name": "skipped", "unique_id": "model.analytics.skipped"
+                }
+              },
+              "parent_map": {
+                "model.analytics.built": [],
+                "model.analytics.failed": [],
+                "model.analytics.skipped": ["model.analytics.failed"]
+              }
+            }
+            """);
+        var manifest = ResultParser.parseManifestWithAssets(runContext, manifestFile.toFile()).manifest();
+        var runResultsFile = runContext.workingDir().path(true).resolve("run_results.json");
+        Files.writeString(runResultsFile, """
+            {
+              "args": {"which": "build"},
+              "results": [
+                {"status": "success", "unique_id": "model.analytics.built", "adapter_response": {}, "timing": []},
+                {"status": "error", "unique_id": "model.analytics.failed", "adapter_response": {}, "timing": []},
+                {"status": "skipped", "unique_id": "model.analytics.skipped", "adapter_response": {}, "timing": []}
+              ]
+            }
+            """);
+
+        ResultParser.parseRunResult(runContext, runResultsFile.toFile(), manifest);
+
+        Map<String, TaskRun> byTaskId = runContext.dynamicWorkerResults().stream()
+            .map(WorkerTaskResult::getTaskRun)
+            .collect(Collectors.toMap(TaskRun::getTaskId, tr -> tr));
+        assertThat(emittedFor(runContext, byTaskId.get("model.analytics.built")), hasSize(1));
+        assertThat(emittedFor(runContext, byTaskId.get("model.analytics.failed")), is(empty()));
+        assertThat(emittedFor(runContext, byTaskId.get("model.analytics.skipped")), is(empty()));
     }
 
     private static boolean isModelLog(LogEntry log, Set<String> modelTaskRunIds, String messagePart) {
@@ -1099,6 +1369,47 @@ class ResultParserTest {
             && modelTaskRunIds.contains(log.getTaskRunId())
             && log.getMessage() != null
             && log.getMessage().contains(messagePart);
+    }
+
+    private static Path writeRunResults(RunContext runContext, String which, String uniqueId, String status) throws IOException {
+        var runResultsFile = runContext.workingDir().path(true).resolve("run_results.json");
+        Files.writeString(runResultsFile, """
+            {
+              "args": {"which": "%s"},
+              "results": [
+                {"status": "%s", "unique_id": "%s", "adapter_response": {}, "timing": []}
+              ]
+            }
+            """.formatted(which, status, uniqueId));
+        return runResultsFile;
+    }
+
+    private static List<String> emittedOutputIds(RunContext runContext) throws Exception {
+        return runContext.assets().emitted().stream().flatMap(e -> e.outputs().stream()).map(a -> a.getId()).toList();
+    }
+
+    private static Path writeStgOrdersManifest(RunContext runContext) throws IOException {
+        var manifestFile = runContext.workingDir().path(true).resolve("manifest.json");
+        Files.writeString(manifestFile, """
+            {
+              "nodes": {
+                "model.analytics.stg_orders": {
+                  "resource_type": "model", "database": "analytics", "schema": "staging",
+                  "name": "stg_orders", "unique_id": "model.analytics.stg_orders"
+                }
+              },
+              "parent_map": {
+                "model.analytics.stg_orders": []
+              }
+            }
+            """);
+        return manifestFile;
+    }
+
+    private static void assertClearedTestMetadata(Map<String, Object> metadata) {
+        assertThat(metadata, hasEntry(is("dbtTestStatus"), nullValue()));
+        assertThat(metadata, hasEntry(is("dbtTestsTotal"), nullValue()));
+        assertThat(metadata, hasEntry(is("dbtTestsFailed"), nullValue()));
     }
 
     private static AssetEmit findEmitWithOutput(List<AssetEmit> emitted, String outputId) {
@@ -1165,6 +1476,47 @@ class ResultParserTest {
         var uri = ResultParser.parseRunResult(runContext, runResultsFile.toFile(), null);
 
         assertThat(uri, is(notNullValue()));
+    }
+
+    @Test
+    void parseRunResult_withReusedAndUnknownStatus_shouldSucceedAndWarnOnce() throws Exception {
+        var runContext = mockRunContext();
+        var runResultsFile = runContext.workingDir().path(true).resolve("run_results.json");
+        var timing = "[{\"name\": \"execute\", \"started_at\": \"2024-01-01T00:00:00Z\", \"completed_at\": \"2024-01-01T00:00:01Z\"}]";
+        Files.writeString(runResultsFile, """
+            {
+              "metadata": {},
+              "results": [
+                {"status": "success", "unique_id": "model.p.a", "execution_time": 1.0, "adapter_response": {}, "timing": TIMING},
+                {"status": "reused", "unique_id": "model.p.b", "execution_time": 0.0, "adapter_response": {}, "timing": TIMING},
+                {"status": "mystery", "unique_id": "model.p.c", "execution_time": 1.0, "adapter_response": {}, "timing": TIMING},
+                {"status": "mystery", "unique_id": "model.p.d", "execution_time": 1.0, "adapter_response": {}, "timing": TIMING}
+              ],
+              "elapsed_time": 2.0
+            }
+            """.replace("TIMING", timing));
+
+        var logs = new CopyOnWriteArrayList<LogEntry>();
+        logQueue.addListener(logs::add);
+
+        ResultParser.parseRunResult(runContext, runResultsFile.toFile(), null);
+
+        var states = runContext.dynamicWorkerResults().stream()
+            .map(r -> r.getTaskRun().getState().getCurrent())
+            .toList();
+        assertThat(states, hasSize(4));
+        assertThat(states.stream().allMatch(s -> s == State.Type.SUCCESS), is(true));
+
+        TestsUtils.awaitLog(logs, l -> l.getMessage() != null && l.getMessage().contains("Unknown dbt node status 'mystery'"));
+        // Logs are async: wait for a later model log so any duplicate WARN would already be in.
+        TestsUtils.awaitLog(logs, l -> "model.p.d".equals(l.getTaskId()));
+        assertThat(
+            List.copyOf(logs).stream()
+                .filter(l -> l.getMessage() != null && l.getMessage().contains("Unknown dbt node status"))
+                .filter(l -> l.getLevel() == Level.WARN)
+                .count(),
+            is(1L)
+        );
     }
 
     @Test
@@ -1410,8 +1762,13 @@ class ResultParserTest {
 
         ResultParser.parseRunResult(runContext, runResultsFile.toFile(), manifest);
 
-        var output = runContext.dynamicWorkerResults().getFirst().getTaskRun().getAssetEmits().getFirst().getOutputs().getFirst();
+        var output = emittedFor(runContext, runContext.dynamicWorkerResults().getFirst().getTaskRun()).getFirst().outputs().getFirst();
         assertThat(output.getMetadata().get("dbtResourceType"), is("model"));
+    }
+
+    private List<AssetEmit> emittedFor(RunContext runContext, TaskRun taskRun) {
+        ((DefaultRunContext) runContext).emitAssetsOfDynamicTaskRuns();
+        return assetManagerFactory.emittedFor(taskRun.getId());
     }
 
     private RunContext mockRunContext() {
