@@ -8,6 +8,7 @@ import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -16,6 +17,7 @@ import io.kestra.core.junit.annotations.KestraTest;
 import io.kestra.core.models.assets.Asset;
 import io.kestra.core.models.assets.AssetIdentifier;
 import io.kestra.core.models.assets.AssetRelationRef;
+import io.kestra.core.models.assets.DatabaseLocator;
 import io.kestra.core.models.property.Property;
 import io.kestra.core.runners.AssetEmit;
 import io.kestra.core.runners.DefaultRunContext;
@@ -124,6 +126,45 @@ class ResultParserTableScopeTest {
     }
 
     @Test
+    void shouldRecordTheHostOfTheProfileOnTheTablesSoTheServerCanMatchItsDatabaseOnlyWhenTheProfileNamesIt() throws Exception {
+        TableScope named = new TableScope("postgres:warehouse.internal:analytics", PROFILE.target());
+
+        ResultParser.parseManifestWithAssets(runContext, fixture("manifest-carts.json"), fixture("run_results-carts-build.json"), true, PROFILE, true);
+        ResultParser.parseManifestWithAssets(runContext, fixture("manifest-carts.json"), fixture("run_results-carts-build.json"), true, named, true);
+
+        assertThat(emitOf(runContext.assets().emitted(), DATABASE + ".marts.orders").outputs().getFirst().getMetadata()).containsEntry("host", "pg");
+        assertThat(emitOf(runContext.assets().emitted(), "postgres:warehouse.internal:analytics.marts.orders").outputs().getFirst().getMetadata()).doesNotContainKey("host");
+    }
+
+    @Test
+    void shouldRecordTheAddressTheDatabaseIdIsBuiltFromSoTheServerCanLinkTheTablesToTheDatabaseListingIt() throws Exception {
+        TableScope nonDefaultPort = new TableScope(null, new ProfileLocator.Target("postgres", "PG", "5433", "analytics"));
+
+        ResultParser.parseManifestWithAssets(runContext, fixture("manifest-carts.json"), fixture("run_results-carts-build.json"), true, nonDefaultPort, true);
+
+        assertThat(tables(runContext.assets().emitted())).isNotEmpty().allSatisfy(table ->
+        {
+            assertThat(table.getPartOf().id()).isEqualTo("postgres:pg:5433:analytics");
+            assertThat(placeholderIdOf(table)).contains(table.getPartOf().id());
+        });
+    }
+
+    @Test
+    void shouldRecordTheDatabaseOfTheProfileOnTheTablesWhenTheManifestNamesNone() throws Exception {
+        Path withoutDatabase = Files.createTempFile("manifest", ".json");
+        Files.writeString(withoutDatabase, Files.readString(fixture("manifest-carts.json").toPath()).replace("\"database\": \"analytics\"", "\"database\": null").replace("\"adapter_type\": \"postgres\"", "\"adapter_type\": \"mysql\""));
+        TableScope mysql = new TableScope(null, new ProfileLocator.Target("mysql", "orders.internal", "3307", "shop"));
+
+        ResultParser.parseManifestWithAssets(runContext, withoutDatabase.toFile(), fixture("run_results-carts-build.json"), true, mysql, true);
+
+        assertThat(tables(runContext.assets().emitted())).isNotEmpty().allSatisfy(table ->
+        {
+            assertThat(table.getPartOf().id()).isEqualTo("mysql:orders.internal:3307:shop");
+            assertThat(placeholderIdOf(table)).contains(table.getPartOf().id());
+        });
+    }
+
+    @Test
     void shouldKeepTheTablesOfTwoServersHoldingADatabaseOfTheSameNameApart() throws Exception {
         TableScope other = new TableScope(null, new ProfileLocator.Target("postgres", "replica.internal", "5432", "analytics"));
 
@@ -159,6 +200,15 @@ class ResultParserTableScopeTest {
 
     private static List<Asset> outputs(List<AssetEmit> emitted) {
         return emitted.stream().flatMap(emit -> emit.outputs().stream()).toList();
+    }
+
+    private static List<Asset> tables(List<AssetEmit> emitted) {
+        return outputs(emitted).stream().filter(asset -> "io.kestra.plugin.ee.assets.Table".equals(asset.getType())).toList();
+    }
+
+    private static Optional<String> placeholderIdOf(Asset table) {
+        Map<String, Object> metadata = table.getMetadata();
+        return DatabaseLocator.placeholderId((String) metadata.get("system"), (String) metadata.get("host"), (String) metadata.get("port"), (String) metadata.get("database"));
     }
 
     private static AssetEmit emitOf(List<AssetEmit> emitted, String outputId) {
