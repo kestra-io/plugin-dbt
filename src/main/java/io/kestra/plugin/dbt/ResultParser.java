@@ -18,6 +18,7 @@ import io.kestra.core.models.assets.Asset;
 import io.kestra.core.models.assets.AssetIdentifier;
 import io.kestra.core.models.assets.AssetRelationRef;
 import io.kestra.core.models.assets.Custom;
+import io.kestra.core.models.assets.DatabaseLocator;
 import io.kestra.core.models.executions.TaskRun;
 import io.kestra.core.models.executions.TaskRunAttempt;
 import io.kestra.core.models.executions.metrics.Counter;
@@ -31,7 +32,6 @@ import io.kestra.core.runners.WorkerTaskResult;
 import io.kestra.core.serializers.JacksonMapper;
 import io.kestra.core.utils.IdUtils;
 import io.kestra.core.utils.ListUtils;
-import io.kestra.plugin.dbt.assets.DatabaseLocator;
 import io.kestra.plugin.dbt.assets.TableScope;
 import io.kestra.plugin.dbt.models.Manifest;
 import io.kestra.plugin.dbt.models.RunResult;
@@ -795,7 +795,7 @@ public abstract class ResultParser {
 
                 assetNodes.put(
                     uniqueId,
-                    new ModelAsset(assetId, uniqueId, databaseId, materialized, metadataFor(system, node.getDatabase(), node.getSchema(), name), dependsOn, lower(node.getResourceType()))
+                    new ModelAsset(assetId, uniqueId, databaseId, materialized, metadataFor(system, scope, node.getDatabase(), node.getSchema(), name), dependsOn, lower(node.getResourceType()))
                 );
             }
         }
@@ -819,7 +819,7 @@ public abstract class ResultParser {
                 String assetId = assetIdFor(databaseId, source.getDatabase(), source.getSchema(), name, uniqueId);
 
                 assetNodes
-                    .put(uniqueId, new ModelAsset(assetId, uniqueId, databaseId, null, metadataFor(system, source.getDatabase(), source.getSchema(), name), List.of(), RESOURCE_TYPE_SOURCE));
+                    .put(uniqueId, new ModelAsset(assetId, uniqueId, databaseId, null, metadataFor(system, scope, source.getDatabase(), source.getSchema(), name), List.of(), RESOURCE_TYPE_SOURCE));
             }
         }
 
@@ -837,14 +837,14 @@ public abstract class ResultParser {
         return resolved;
     }
 
-    private static Map<String, Object> metadataFor(String system, String database, String schema, String name) {
+    private static Map<String, Object> metadataFor(String system, TableScope scope, String database, String schema, String name) {
         Map<String, Object> metadata = new HashMap<>();
         if (hasValue(system)) {
             metadata.put("system", system);
         }
-        if (hasValue(database)) {
-            metadata.put("database", database);
-        }
+        scope.host().ifPresent(host -> metadata.put("host", host));
+        scope.port().ifPresent(port -> metadata.put("port", port));
+        scope.database(database).ifPresent(value -> metadata.put("database", value));
         if (hasValue(schema)) {
             metadata.put("schema", schema);
         }
