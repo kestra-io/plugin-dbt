@@ -431,7 +431,7 @@ public class DbtCLI extends AbstractExecScript implements RunnableTask<DbtCLI.Ou
         title = "Database asset the built tables belong to",
         description = """
             The id of the `io.kestra.plugin.ee.assets.Database` asset, for when dbt connects through a proxy or an alias and the host of `profiles` is not the one the database is recorded under.
-            Without it, the id is built from the target of `profiles`, `<system>:<host>[:<port>]:<database>`, the same id the Terraform and OpenTofu Deploy tasks give the database they create. Each table is then `<database id>.<schema>.<table>`, part of that Database."""
+            Without it, the id is built from the target of `profiles`, `<system>:<host>[:<port>]:<database>`, and Kestra makes the tables part of the Database a deployment records as reached at that host, directly or through DNS. Each table is then `<database id>.<schema>.<table>`."""
     )
     @PluginProperty(group = "advanced")
     private Property<String> databaseAsset;
