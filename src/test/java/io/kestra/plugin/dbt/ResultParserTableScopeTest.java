@@ -124,6 +124,17 @@ class ResultParserTableScopeTest {
     }
 
     @Test
+    void shouldRecordTheHostOfTheProfileOnTheTablesSoTheServerCanMatchItsDatabaseOnlyWhenTheProfileNamesIt() throws Exception {
+        TableScope named = new TableScope("postgres:warehouse.internal:analytics", PROFILE.target());
+
+        ResultParser.parseManifestWithAssets(runContext, fixture("manifest-carts.json"), fixture("run_results-carts-build.json"), true, PROFILE, true);
+        ResultParser.parseManifestWithAssets(runContext, fixture("manifest-carts.json"), fixture("run_results-carts-build.json"), true, named, true);
+
+        assertThat(emitOf(runContext.assets().emitted(), DATABASE + ".marts.orders").outputs().getFirst().getMetadata()).containsEntry("host", "pg");
+        assertThat(emitOf(runContext.assets().emitted(), "postgres:warehouse.internal:analytics.marts.orders").outputs().getFirst().getMetadata()).doesNotContainKey("host");
+    }
+
+    @Test
     void shouldKeepTheTablesOfTwoServersHoldingADatabaseOfTheSameNameApart() throws Exception {
         TableScope other = new TableScope(null, new ProfileLocator.Target("postgres", "replica.internal", "5432", "analytics"));
 

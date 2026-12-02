@@ -795,7 +795,7 @@ public abstract class ResultParser {
 
                 assetNodes.put(
                     uniqueId,
-                    new ModelAsset(assetId, uniqueId, databaseId, materialized, metadataFor(system, node.getDatabase(), node.getSchema(), name), dependsOn, lower(node.getResourceType()))
+                    new ModelAsset(assetId, uniqueId, databaseId, materialized, metadataFor(system, scope, node.getDatabase(), node.getSchema(), name), dependsOn, lower(node.getResourceType()))
                 );
             }
         }
@@ -819,7 +819,7 @@ public abstract class ResultParser {
                 String assetId = assetIdFor(databaseId, source.getDatabase(), source.getSchema(), name, uniqueId);
 
                 assetNodes
-                    .put(uniqueId, new ModelAsset(assetId, uniqueId, databaseId, null, metadataFor(system, source.getDatabase(), source.getSchema(), name), List.of(), RESOURCE_TYPE_SOURCE));
+                    .put(uniqueId, new ModelAsset(assetId, uniqueId, databaseId, null, metadataFor(system, scope, source.getDatabase(), source.getSchema(), name), List.of(), RESOURCE_TYPE_SOURCE));
             }
         }
 
@@ -837,11 +837,12 @@ public abstract class ResultParser {
         return resolved;
     }
 
-    private static Map<String, Object> metadataFor(String system, String database, String schema, String name) {
+    private static Map<String, Object> metadataFor(String system, TableScope scope, String database, String schema, String name) {
         Map<String, Object> metadata = new HashMap<>();
         if (hasValue(system)) {
             metadata.put("system", system);
         }
+        scope.host().ifPresent(host -> metadata.put("host", host));
         if (hasValue(database)) {
             metadata.put("database", database);
         }
