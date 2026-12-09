@@ -105,7 +105,7 @@ class BuildTest {
         Build task = Build.builder()
             .thread(Property.ofValue(8))
             .taskRunner(Process.instance())
-            .env(Property.ofValue(Map.of("GOOGLE_APPLICATION_CREDENTIALS", credentialsPath)))
+            .env(Property.ofValue(new HashMap<>(Map.of("GOOGLE_APPLICATION_CREDENTIALS", credentialsPath))))
             .build();
 
         ScriptOutput runOutput = task.run(runContext);

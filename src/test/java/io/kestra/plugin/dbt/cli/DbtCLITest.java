@@ -4,6 +4,7 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -53,8 +54,6 @@ class DbtCLITest {
 
     private static final String ALERT_WEBHOOK_URL = "http://localhost:28284/hooks/alert";
 
-    private static final Property<Map<String, String>> GCP_CREDENTIALS_ENV = Property.ofValue(Map.of("GOOGLE_APPLICATION_CREDENTIALS", "sa.json"));
-
     private static final String PROFILES = """
         unit-kestra:
           outputs:
@@ -97,7 +96,7 @@ class DbtCLITest {
             )
             .logFormat(Property.ofValue(logFormat))
             .containerImage(Property.ofValue("ghcr.io/kestra-io/dbt-bigquery:latest"))
-            .env(GCP_CREDENTIALS_ENV)
+            .env(gcpCredentialsEnv())
             .commands(Property.ofValue(List.of("dbt build --select zipcode")))
             .build();
 
@@ -121,7 +120,7 @@ class DbtCLITest {
                 Property.ofValue(PROFILES)
             )
             .containerImage(Property.ofValue("ghcr.io/kestra-io/dbt-bigquery:latest"))
-            .env(GCP_CREDENTIALS_ENV)
+            .env(gcpCredentialsEnv())
             .commands(Property.ofValue(List.of("dbt build --select zipcode")))
             .storeManifest(
                 DbtCLI.KvStoreManifest.builder()
@@ -155,7 +154,7 @@ class DbtCLITest {
             .profiles(Property.ofValue(PROFILES))
             .projectDir(Property.ofValue("unit-kestra"))
             .containerImage(Property.ofValue("ghcr.io/kestra-io/dbt-bigquery:latest"))
-            .env(GCP_CREDENTIALS_ENV)
+            .env(gcpCredentialsEnv())
             .commands(Property.ofValue(List.of("dbt build --select zipcode --project-dir unit-kestra")))
             .loadManifest(
                 DbtCLI.KvStoreManifest.builder()
@@ -228,7 +227,7 @@ class DbtCLITest {
             .type(DbtCLI.class.getName())
             .profiles(Property.ofValue(PROFILES))
             .containerImage(Property.ofValue("ghcr.io/kestra-io/dbt-bigquery:latest"))
-            .env(GCP_CREDENTIALS_ENV)
+            .env(gcpCredentialsEnv())
             .commands(
                 Property.ofValue(
                     List.of(
@@ -253,6 +252,11 @@ class DbtCLITest {
         assertThat("finalState should be WARNING", runOutput.finalState().get(), is(State.Type.WARNING));
     }
 
+    // The task runner adds its own variables to this map, so it has to be mutable.
+    private static Property<Map<String, String>> gcpCredentialsEnv() {
+        return Property.ofValue(new HashMap<>(Map.of("GOOGLE_APPLICATION_CREDENTIALS", "sa.json")));
+    }
+
     private void createSaFile(Path workingDir) throws IOException {
         String credentialsPath = System.getenv("GOOGLE_APPLICATION_CREDENTIALS");
         Assumptions.assumeTrue(credentialsPath != null && !credentialsPath.isBlank(), "GOOGLE_APPLICATION_CREDENTIALS is not set");
@@ -272,7 +276,7 @@ class DbtCLITest {
             .type(DbtCLI.class.getName())
             .profiles(Property.ofValue(PROFILES))
             .containerImage(Property.ofValue("ghcr.io/kestra-io/dbt-bigquery:latest"))
-            .env(GCP_CREDENTIALS_ENV)
+            .env(gcpCredentialsEnv())
             .commands(
                 Property.ofValue(
                     List.of(
@@ -499,7 +503,7 @@ class DbtCLITest {
             .projectDir(Property.ofValue("unit-kestra"))
             .commands(Property.ofValue(List.of("dbt build")))
             .containerImage(Property.ofValue("ghcr.io/kestra-io/dbt-bigquery:latest"))
-            .env(GCP_CREDENTIALS_ENV)
+            .env(gcpCredentialsEnv())
             .profiles(Property.ofValue(PROFILES))
             .build();
 
