@@ -116,7 +116,20 @@ dependencies {
 /**********************************************************************************************************************\
  * Jacoco
  **********************************************************************************************************************/
+configurations {
+    coreTestResources
+}
+
+dependencies {
+    coreTestResources(group: "io.kestra", name: "core", version: kestraVersion, classifier: "tests") {
+        transitive = false
+    }
+}
+
+// The shared locator vectors are read from core's tests jar, kept off the classpath since it carries core's test configuration.
 test {
+    inputs.files(configurations.coreTestResources)
+    jvmArgumentProviders.add({ ["-Dkestra.core.tests.jar=${configurations.coreTestResources.singleFile.absolutePath}".toString()] } as CommandLineArgumentProvider)
     finalizedBy jacocoTestReport
 }
 
