@@ -1,11 +1,10 @@
 package io.kestra.plugin.dbt.cli;
 
-import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.util.Base64;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -62,13 +61,12 @@ class DbtCLITest {
               dataset: kestra_unit_test_us
               fixed_retries: 1
               location: US
-              method: service-account
+              method: oauth
               priority: interactive
               project: kestra-unit-test
               threads: 1
               timeout_seconds: 300
               type: bigquery
-              keyfile: sa.json
           target: dev
         """;
 
@@ -98,6 +96,7 @@ class DbtCLITest {
             )
             .logFormat(Property.ofValue(logFormat))
             .containerImage(Property.ofValue("ghcr.io/kestra-io/dbt-bigquery:latest"))
+            .env(gcpCredentialsEnv())
             .commands(Property.ofValue(List.of("dbt build --select zipcode")))
             .build();
 
@@ -121,6 +120,7 @@ class DbtCLITest {
                 Property.ofValue(PROFILES)
             )
             .containerImage(Property.ofValue("ghcr.io/kestra-io/dbt-bigquery:latest"))
+            .env(gcpCredentialsEnv())
             .commands(Property.ofValue(List.of("dbt build --select zipcode")))
             .storeManifest(
                 DbtCLI.KvStoreManifest.builder()
@@ -154,6 +154,7 @@ class DbtCLITest {
             .profiles(Property.ofValue(PROFILES))
             .projectDir(Property.ofValue("unit-kestra"))
             .containerImage(Property.ofValue("ghcr.io/kestra-io/dbt-bigquery:latest"))
+            .env(gcpCredentialsEnv())
             .commands(Property.ofValue(List.of("dbt build --select zipcode --project-dir unit-kestra")))
             .loadManifest(
                 DbtCLI.KvStoreManifest.builder()
@@ -226,6 +227,7 @@ class DbtCLITest {
             .type(DbtCLI.class.getName())
             .profiles(Property.ofValue(PROFILES))
             .containerImage(Property.ofValue("ghcr.io/kestra-io/dbt-bigquery:latest"))
+            .env(gcpCredentialsEnv())
             .commands(
                 Property.ofValue(
                     List.of(
@@ -250,37 +252,21 @@ class DbtCLITest {
         assertThat("finalState should be WARNING", runOutput.finalState().get(), is(State.Type.WARNING));
     }
 
+    // The task runner adds its own variables to this map, so it has to be mutable.
+    private static Property<Map<String, String>> gcpCredentialsEnv() {
+        return Property.ofValue(new HashMap<>(Map.of("GOOGLE_APPLICATION_CREDENTIALS", "sa.json")));
+    }
+
     private void createSaFile(Path workingDir) throws IOException {
         String credentialsPath = System.getenv("GOOGLE_APPLICATION_CREDENTIALS");
-        String encodedServiceAccount = System.getenv("GOOGLE_SERVICE_ACCOUNT");
+        Assumptions.assumeTrue(credentialsPath != null && !credentialsPath.isBlank(), "GOOGLE_APPLICATION_CREDENTIALS is not set");
 
-        Path workingDirSa = workingDir.resolve("sa.json");
-
-        if (credentialsPath != null && !credentialsPath.isBlank()) {
-            Path credFile = Path.of(credentialsPath);
-            Assumptions.assumeTrue(
-                Files.exists(credFile) && Files.size(credFile) > 0,
-                "GOOGLE_APPLICATION_CREDENTIALS file does not exist or is empty"
-            );
-            Files.copy(credFile, workingDirSa);
-            return;
-        }
-
+        Path credFile = Path.of(credentialsPath);
         Assumptions.assumeTrue(
-            encodedServiceAccount != null && !encodedServiceAccount.isBlank(),
-            "GOOGLE_APPLICATION_CREDENTIALS or GOOGLE_SERVICE_ACCOUNT must be set"
+            Files.exists(credFile) && Files.size(credFile) > 0,
+            "GOOGLE_APPLICATION_CREDENTIALS file does not exist or is empty"
         );
-
-        byte[] decoded;
-        try {
-            decoded = Base64.getDecoder().decode(encodedServiceAccount.getBytes());
-        } catch (IllegalArgumentException e) {
-            Assumptions.abort("GOOGLE_SERVICE_ACCOUNT is not valid Base64: " + e.getMessage());
-            return;
-        }
-        try (var inputStream = new ByteArrayInputStream(decoded)) {
-            Files.copy(inputStream, workingDirSa);
-        }
+        Files.copy(credFile, workingDir.resolve("sa.json"));
     }
 
     @Test
@@ -290,6 +276,7 @@ class DbtCLITest {
             .type(DbtCLI.class.getName())
             .profiles(Property.ofValue(PROFILES))
             .containerImage(Property.ofValue("ghcr.io/kestra-io/dbt-bigquery:latest"))
+            .env(gcpCredentialsEnv())
             .commands(
                 Property.ofValue(
                     List.of(
@@ -516,6 +503,7 @@ class DbtCLITest {
             .projectDir(Property.ofValue("unit-kestra"))
             .commands(Property.ofValue(List.of("dbt build")))
             .containerImage(Property.ofValue("ghcr.io/kestra-io/dbt-bigquery:latest"))
+            .env(gcpCredentialsEnv())
             .profiles(Property.ofValue(PROFILES))
             .build();
 

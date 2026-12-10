@@ -1,7 +1,6 @@
 package io.kestra.plugin.dbt.cli;
 
 import java.io.BufferedReader;
-import java.io.ByteArrayInputStream;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStreamReader;
@@ -45,13 +44,12 @@ class BuildTest {
               dataset: kestra_unit_test_us
               fixed_retries: 1
               location: US
-              method: service-account
+              method: oauth
               priority: interactive
               project: kestra-unit-test
               threads: 1
               timeout_seconds: 300
               type: bigquery
-              keyfile: sa.json
           target: dev
         """;
     @Inject
@@ -99,22 +97,15 @@ class BuildTest {
 
         copyFolder(Path.of(Objects.requireNonNull(this.getClass().getClassLoader().getResource("project")).getPath()), runContext.workingDir().path(true));
 
-        // Copy sa.json before to run the task
-        String encodedServiceAccount = System.getenv("GOOGLE_SERVICE_ACCOUNT");
-        Assumptions.assumeTrue(encodedServiceAccount != null && !encodedServiceAccount.isBlank(), "GOOGLE_SERVICE_ACCOUNT is not set");
-        try (var inputStream = new ByteArrayInputStream(Base64.getDecoder().decode(encodedServiceAccount.getBytes()))) {
-            Files.copy(inputStream, runContext.workingDir().resolve(Path.of("sa.json")));
-        }
-
-        Map<String, String> env = new HashMap<>();
-        env.put("GOOGLE_APPLICATION_CREDENTIALS", runContext.workingDir().resolve(Path.of("sa.json")).toString());
+        String credentialsPath = System.getenv("GOOGLE_APPLICATION_CREDENTIALS");
+        Assumptions.assumeTrue(credentialsPath != null && !credentialsPath.isBlank(), "GOOGLE_APPLICATION_CREDENTIALS is not set");
 
         setup.run(runContext);
 
         Build task = Build.builder()
             .thread(Property.ofValue(8))
             .taskRunner(Process.instance())
-            .env(Property.ofValue(env))
+            .env(Property.ofValue(new HashMap<>(Map.of("GOOGLE_APPLICATION_CREDENTIALS", credentialsPath))))
             .build();
 
         ScriptOutput runOutput = task.run(runContext);
@@ -145,12 +136,14 @@ class BuildTest {
         var output = task.run(runContext);
 
         assertThat(output.getExitCode(), is(0));
-        assertThat(output.getOutputFiles(), allOf(
-            hasKey("dbt/target/manifest.json"),
-            hasKey("dbt/target/run_results.json"),
-            hasKey("manifest.json"),
-            hasKey("run_results.json")
-        ));
+        assertThat(
+            output.getOutputFiles(), allOf(
+                hasKey("dbt/target/manifest.json"),
+                hasKey("dbt/target/run_results.json"),
+                hasKey("manifest.json"),
+                hasKey("run_results.json")
+            )
+        );
         assertThat(runContext.dynamicWorkerResults(), hasSize(1));
         assertThat(runContext.dynamicWorkerResults().getFirst().getTaskRun().getTaskId(), is("model.analytics.stg_orders"));
     }
