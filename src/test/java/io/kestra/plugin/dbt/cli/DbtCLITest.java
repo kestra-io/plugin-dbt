@@ -735,6 +735,17 @@ class DbtCLITest {
         assertThat(logs.stream().anyMatch(l -> l.getMessage().contains("points to dbt's own `target` directory")), is(false));
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"../..", "../outside", "/tmp/outside"})
+    void run_withProjectDirOutsideWorkingDirectory_shouldBeRejected(String projectDir) throws Exception {
+        var task = processTask("echo ok").projectDir(Property.ofValue(projectDir)).build();
+        var runContext = TestsUtils.mockRunContext(runContextFactory, task, Map.of());
+
+        var exception = assertThrows(IllegalArgumentException.class, () -> task.run(runContext));
+
+        assertThat(exception.getMessage(), containsString("`projectDir`"));
+    }
+
     @Test
     void run_withStateInStateDirectory_shouldNotWarn() throws Exception {
         var task = processTask("dbt build --state .kestra-state", "echo done-marker").beforeCommands(FAKE_DBT_BEFORE).build();

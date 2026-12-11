@@ -7,7 +7,7 @@ tasks:
   - id: wd
     type: io.kestra.plugin.core.flow.WorkingDirectory
     inputFiles:
-      dbt_project.yml: |
+      dbt/dbt_project.yml: |
         name: 'my_dbt_project'
         version: '1.0.0'
         config-version: 2
@@ -36,11 +36,11 @@ tasks:
               path: dbt.duckdb
               threads: 4
           target: dev
-      seeds/orders.csv: |
+      dbt/seeds/orders.csv: |
         id,loaded_at
         1,2024-01-01 00:00:00
         2,2024-01-02 00:00:00
-      models/sources.yml: |
+      dbt/models/sources.yml: |
         version: 2
         sources:
           - name: raw
@@ -50,17 +50,17 @@ tasks:
                 loaded_at_field: loaded_at
                 freshness:
                   warn_after: {count: 1000000, period: day}
-      models/stg_orders.sql: |
+      dbt/models/stg_orders.sql: |
         select * from {% raw %}{{ source('raw', 'orders') }}{% endraw %}
-      models/orders_summary.sql: |
+      dbt/models/orders_summary.sql: |
         select count(*) as n from {% raw %}{{ ref('stg_orders') }}{% endraw %}
-      models/unrelated.sql: |
+      dbt/models/unrelated.sql: |
         select 1 as id
       check_results.py: |
         import json
         import sys
 
-        results = json.load(open("target/run_results.json"))["results"]
+        results = json.load(open("dbt/target/run_results.json"))["results"]
         built = {result["unique_id"].split(".")[-1] for result in results}
         expected = set(sys.argv[1:])
         assert built == expected, f"expected {expected} to be built, got {built}"
@@ -72,6 +72,7 @@ tasks:
           type: io.kestra.plugin.scripts.runner.docker.Docker
           delete: true
         containerImage: ghcr.io/kestra-io/dbt-duckdb:latest
+        projectDir: dbt
         storeManifest:
           namespace: "{{ flow.namespace }}"
           key: "{{ execution.id }}_manifest.json"
@@ -89,6 +90,7 @@ tasks:
           type: io.kestra.plugin.scripts.runner.docker.Docker
           delete: true
         containerImage: ghcr.io/kestra-io/dbt-duckdb:latest
+        projectDir: dbt
         loadManifest:
           namespace: "{{ flow.namespace }}"
           key: "{{ execution.id }}_manifest.json"
@@ -112,6 +114,7 @@ tasks:
           type: io.kestra.plugin.scripts.runner.docker.Docker
           delete: true
         containerImage: ghcr.io/kestra-io/dbt-duckdb:latest
+        projectDir: dbt
         loadManifest:
           namespace: "{{ flow.namespace }}"
           key: "{{ execution.id }}_manifest.json"
@@ -125,7 +128,7 @@ tasks:
           namespace: "{{ flow.namespace }}"
           key: "{{ execution.id }}_sources.json"
         commands:
-          - echo '3,2024-02-01 00:00:00' >> seeds/orders.csv
+          - echo '3,2024-02-01 00:00:00' >> dbt/seeds/orders.csv
           - dbt seed
           - dbt source freshness
           - 'dbt build --select "state:modified+ source_status:fresher+" --state .kestra-state'

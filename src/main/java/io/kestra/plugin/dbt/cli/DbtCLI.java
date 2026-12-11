@@ -11,9 +11,6 @@ import java.util.List;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 
-import com.fasterxml.jackson.annotation.JsonInclude;
-import com.fasterxml.jackson.databind.ObjectMapper;
-
 import org.apache.commons.io.FileUtils;
 import org.apache.commons.lang3.StringUtils;
 
@@ -287,15 +284,12 @@ import lombok.extern.jackson.Jacksonized;
         ),
         @Example(
             title = """
-                Rebuild only what changed, using the previous run's state. `dbt source freshness` writes `target/sources.json`, and `dbt build --select "state:modified+ source_status:fresher+" --state .kestra-state` runs the models whose code changed or whose sources received new data since the last stored run. \
-                `loadManifest` and `loadSources` write the stored files to `.kestra-state/`, a directory dbt never overwrites. `storeManifest` and `storeSources` save the new state after a successful run. `sources.json` is stored only when the run succeeds, so a failed build is retried on the next run.
+                Rebuild only what changed since the last run. `loadManifest`/`loadSources` write the stored state to `.kestra-state/`, `storeManifest`/`storeSources` save the new state after a successful run (`sources.json` only when the run succeeds).
 
-                Things to know:
-                - First run: both selectors fail when nothing is stored yet (no comparison manifest, no previous `sources.json`). Bootstrap once with a plain `dbt source freshness` and `dbt build`, then switch to the selectors.
-                - Set `projectDir` when the dbt project is not in the working directory, so `.kestra-state/` lands in the project root, where dbt resolves `--state`.
-                - With a remote task runner, capture the new files with `outputFiles` (for example `target/manifest.json` and `target/sources.json`) so they can be stored.
-                - The KV Store has no compare-and-swap: concurrent runs storing to the same key overwrite each other (last write wins). Use one key per flow, or set `concurrency.limit: 1` on the flow.
-                - Sources need `loaded_at_field` or `loaded_at_query` to count as `fresher`. `updates_on` is not supported and is ignored.""",
+                - First run: pick the bootstrap command. Both selectors fail while nothing is stored yet.
+                - Set `projectDir` when the project is not in the working directory. With a remote task runner, capture `target/manifest.json` and `target/sources.json` with `outputFiles`.
+                - The KV Store has no compare-and-swap, so concurrent runs overwrite each other: use one key per flow or `concurrency.limit: 1`.
+                - Sources need `loaded_at_field` or `loaded_at_query` to count as `fresher`. `updates_on` is ignored.""",
             full = true,
             code = """
                 id: dbt_state_aware_build
@@ -303,6 +297,15 @@ import lombok.extern.jackson.Jacksonized;
 
                 concurrency:
                   limit: 1
+
+                inputs:
+                  - id: dbt_command
+                    type: SELECT
+                    allowCustomValue: true
+                    defaults: dbt build --target prod
+                    values:
+                      - dbt build --target prod
+                      - 'dbt build --target prod --select "state:modified+ source_status:fresher+" --state .kestra-state'
 
                 tasks:
                   - id: dbt
@@ -333,7 +336,7 @@ import lombok.extern.jackson.Jacksonized;
                           key: "{{ flow.id }}_sources.json"
                         commands:
                           - dbt source freshness --target prod
-                          - dbt build --target prod --select "state:modified+ source_status:fresher+" --state .kestra-state
+                          - "{{ inputs.dbt_command }}"
                         profiles: |
                           my_dbt_project:
                             outputs:
@@ -472,8 +475,6 @@ public class DbtCLI extends AbstractExecScript implements RunnableTask<DbtCLI.Ou
     private static final String FUSION_IMAGE = "ghcr.io/kestra-io/dbt-fusion";
     private static final String STATE_DIR = ".kestra-state";
     private static final String TARGET_DIR = "target";
-    // The shared mapper drops null values, which dbt reads as a changed node (`freshness.error_after.count: null`), so every source would count as `state:modified`.
-    private static final ObjectMapper STATE_MAPPER = JacksonMapper.ofJson().copy().setSerializationInclusion(JsonInclude.Include.ALWAYS);
 
     @Schema(
         title = "dbt commands to execute",
@@ -632,6 +633,13 @@ public class DbtCLI extends AbstractExecScript implements RunnableTask<DbtCLI.Ou
                 : builtCommandsWrapper;
 
             var rProjectDir = runContext.render(projectDir).as(String.class);
+            rProjectDir.ifPresent(dir ->
+            {
+                var workingDirectory = commandsWrapper.getWorkingDirectory().normalize();
+                if (Path.of(dir).isAbsolute() || !workingDirectory.resolve(dir).normalize().startsWith(workingDirectory)) {
+                    throw new IllegalArgumentException("`projectDir` must be a relative path inside the task working directory, got '" + dir + "'.");
+                }
+            });
             Path projectWorkingDirectory = rProjectDir
                 .map(s -> commandsWrapper.getWorkingDirectory().resolve(s))
                 .orElseGet(commandsWrapper::getWorkingDirectory);
@@ -651,8 +659,9 @@ public class DbtCLI extends AbstractExecScript implements RunnableTask<DbtCLI.Ou
             }
 
             if (this.getLoadSources() != null) {
-                KVStore loadSourcesKvStore = runContext.namespaceKv(
-                    runContext.render(this.getLoadSources().getNamespace()).as(String.class).orElseThrow()
+                var loadSourcesKvStore = runContext.namespaceKv(
+                    runContext.render(this.getLoadSources().getNamespace()).as(String.class)
+                        .orElseThrow(() -> new IllegalArgumentException("`loadSources.namespace` must not be empty."))
                 );
                 loadArtifact(
                     runContext, loadSourcesKvStore, this.getLoadSources(), "loadSources", "sources.json",
@@ -828,7 +837,7 @@ public class DbtCLI extends AbstractExecScript implements RunnableTask<DbtCLI.Ou
         throws IOException, ResourceExpiredException, IllegalVariableEvaluationException {
         var rKey = runContext.render(source.getKey()).as(String.class)
             .orElseThrow(() -> new IllegalArgumentException("`" + propertyName + ".key` must not be empty."));
-        Optional<KVValue> artifactValue = kvStore.getValue(rKey);
+        var artifactValue = kvStore.getValue(rKey);
 
         if (artifactValue.isEmpty() || artifactValue.get().value() == null || StringUtils.isBlank(artifactValue.get().value().toString())) {
             runContext.logger().warn(
@@ -838,9 +847,10 @@ public class DbtCLI extends AbstractExecScript implements RunnableTask<DbtCLI.Ou
             return;
         }
         var value = artifactValue.get().value();
+        // The shared mapper drops null values, which dbt reads as a changed node (`freshness.error_after.count: null`), so every source would count as `state:modified`.
         var content = value instanceof String valueAsString
             ? valueAsString
-            : STATE_MAPPER.writeValueAsString(value);
+            : JacksonMapper.ofJsonWithNullValues().writeValueAsString(value);
 
         for (var targetFile : targetFiles) {
             FileUtils.writeStringToFile(targetFile.toFile(), content, StandardCharsets.UTF_8);
@@ -860,7 +870,8 @@ public class DbtCLI extends AbstractExecScript implements RunnableTask<DbtCLI.Ou
             return;
         }
 
-        var kvStore = runContext.namespaceKv(runContext.render(this.getStoreSources().getNamespace()).as(String.class).orElseThrow());
+        var kvStore = runContext.namespaceKv(runContext.render(this.getStoreSources().getNamespace()).as(String.class)
+            .orElseThrow(() -> new IllegalArgumentException("`storeSources.namespace` must not be empty.")));
         var rKey = runContext.render(this.getStoreSources().getKey()).as(String.class)
             .orElseThrow(() -> new IllegalArgumentException("`storeSources.key` must not be empty."));
         kvStore.put(rKey, new KVValueAndMetadata(null, JacksonMapper.toObject(Files.readString(sourcesFile.toPath()))));
