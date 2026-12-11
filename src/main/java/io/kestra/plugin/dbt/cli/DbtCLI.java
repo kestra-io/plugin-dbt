@@ -11,6 +11,9 @@ import java.util.List;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 
+import com.fasterxml.jackson.annotation.JsonInclude;
+import com.fasterxml.jackson.databind.ObjectMapper;
+
 import org.apache.commons.io.FileUtils;
 import org.apache.commons.lang3.StringUtils;
 
@@ -54,7 +57,7 @@ import lombok.extern.jackson.Jacksonized;
 @NoArgsConstructor
 @Schema(
     title = "Run dbt commands via CLI",
-    description = "Executes dbt CLI commands in the working directory using a configurable runner or container image so you can orchestrate dbt projects inside a Kestra flow (e.g., rebuild models before downstream loads or data quality checks). Adds `--project-dir` and `--log-format` to dbt commands when applicable, parses run results, and can persist or reload `manifest.json` from the KV Store."
+    description = "Executes dbt CLI commands in the working directory using a configurable runner or container image so you can orchestrate dbt projects inside a Kestra flow (e.g., rebuild models before downstream loads or data quality checks). Adds `--project-dir` and `--log-format` to dbt commands when applicable, parses run results, and can persist or reload `manifest.json` and `sources.json` from the KV Store."
 )
 @Plugin(
     examples = {
@@ -224,7 +227,7 @@ import lombok.extern.jackson.Jacksonized;
                 """
         ),
         @Example(
-            title = "Clone a [Git repository](https://github.com/kestra-io/dbt-example) and build dbt models using the `--defer` flag. The `loadManifest` property will fetch an existing `manifest.json` and use it to run a subset of models that have changed since the last run.",
+            title = "Clone a [Git repository](https://github.com/kestra-io/dbt-example) and build dbt models using the `--defer` flag. The `loadManifest` property will fetch an existing `manifest.json` and write it to `.kestra-state/`, so `--state .kestra-state` compares against the last stored manifest and runs only the models that have changed since the last run.",
             full = true,
             code = """
                 id: dbt_defer
@@ -236,7 +239,7 @@ import lombok.extern.jackson.Jacksonized;
                     defaults: dbt build --project-dir dbt --target prod
                     values:
                       - dbt build --target prod
-                      - dbt build --target prod --select state:modified+ --defer --state ./target
+                      - dbt build --target prod --select state:modified+ --defer --state .kestra-state
 
                 tasks:
                   - id: dbt
@@ -280,6 +283,65 @@ import lombok.extern.jackson.Jacksonized;
                                 threads: 16
                                 timeout_seconds: 300
                             target: dev
+                """
+        ),
+        @Example(
+            title = """
+                Rebuild only what changed, using the previous run's state. `dbt source freshness` writes `target/sources.json`, and `dbt build --select "state:modified+ source_status:fresher+" --state .kestra-state` runs the models whose code changed or whose sources received new data since the last stored run. \
+                `loadManifest` and `loadSources` write the stored files to `.kestra-state/`, a directory dbt never overwrites. `storeManifest` and `storeSources` save the new state after a successful run. `sources.json` is stored only when the run succeeds, so a failed build is retried on the next run.
+
+                Things to know:
+                - First run: both selectors fail when nothing is stored yet (no comparison manifest, no previous `sources.json`). Bootstrap once with a plain `dbt source freshness` and `dbt build`, then switch to the selectors.
+                - Set `projectDir` when the dbt project is not in the working directory, so `.kestra-state/` lands in the project root, where dbt resolves `--state`.
+                - With a remote task runner, capture the new files with `outputFiles` (for example `target/manifest.json` and `target/sources.json`) so they can be stored.
+                - The KV Store has no compare-and-swap: concurrent runs storing to the same key overwrite each other (last write wins). Use one key per flow, or set `concurrency.limit: 1` on the flow.
+                - Sources need `loaded_at_field` or `loaded_at_query` to count as `fresher`. `updates_on` is not supported and is ignored.""",
+            full = true,
+            code = """
+                id: dbt_state_aware_build
+                namespace: company.team
+
+                concurrency:
+                  limit: 1
+
+                tasks:
+                  - id: dbt
+                    type: io.kestra.plugin.core.flow.WorkingDirectory
+                    tasks:
+                      - id: clone_repository
+                        type: io.kestra.plugin.git.Clone
+                        url: https://github.com/kestra-io/dbt-example
+                        branch: master
+
+                      - id: dbt_build
+                        type: io.kestra.plugin.dbt.cli.DbtCLI
+                        taskRunner:
+                          type: io.kestra.plugin.scripts.runner.docker.Docker
+                        containerImage: ghcr.io/kestra-io/dbt-duckdb:latest
+                        projectDir: dbt
+                        loadManifest:
+                          namespace: "{{ flow.namespace }}"
+                          key: "{{ flow.id }}_manifest.json"
+                        loadSources:
+                          namespace: "{{ flow.namespace }}"
+                          key: "{{ flow.id }}_sources.json"
+                        storeManifest:
+                          namespace: "{{ flow.namespace }}"
+                          key: "{{ flow.id }}_manifest.json"
+                        storeSources:
+                          namespace: "{{ flow.namespace }}"
+                          key: "{{ flow.id }}_sources.json"
+                        commands:
+                          - dbt source freshness --target prod
+                          - dbt build --target prod --select "state:modified+ source_status:fresher+" --state .kestra-state
+                        profiles: |
+                          my_dbt_project:
+                            outputs:
+                              prod:
+                                type: duckdb
+                                path: dbt2.duckdb
+                                threads: 4
+                            target: prod
                 """
         ),
         @Example(
@@ -408,6 +470,10 @@ import lombok.extern.jackson.Jacksonized;
 public class DbtCLI extends AbstractExecScript implements RunnableTask<DbtCLI.Output> {
     private static final String CORE_IMAGE = "ghcr.io/kestra-io/dbt";
     private static final String FUSION_IMAGE = "ghcr.io/kestra-io/dbt-fusion";
+    private static final String STATE_DIR = ".kestra-state";
+    private static final String TARGET_DIR = "target";
+    // The shared mapper drops null values, which dbt reads as a changed node (`freshness.error_after.count: null`), so every source would count as `state:modified`.
+    private static final ObjectMapper STATE_MAPPER = JacksonMapper.ofJson().copy().setSerializationInclusion(JsonInclude.Include.ALWAYS);
 
     @Schema(
         title = "dbt commands to execute",
@@ -466,10 +532,32 @@ public class DbtCLI extends AbstractExecScript implements RunnableTask<DbtCLI.Ou
 
     @Schema(
         title = "Load manifest",
-        description = "Fetches an existing `manifest.json` from the KV Store and writes it to `target/manifest.json` (under `projectDir` when set) before running commands; logs a warning if absent."
+        description = """
+            Fetches an existing `manifest.json` from the KV Store and writes it to `.kestra-state/manifest.json` and, for backward compatibility, to `target/manifest.json` (both under `projectDir` when set) before running commands. \
+            Pass `--state .kestra-state` to dbt so that dbt never reads a state that its own run overwrites. A warning is logged if the key is absent."""
     )
     @PluginProperty(group = "advanced")
     protected KvStoreManifest loadManifest;
+
+    @Schema(
+        title = "Store sources",
+        description = """
+            Persists `target/sources.json`, written by `dbt source freshness`, to the KV Store under the provided namespace/key. \
+            It is stored only when the run succeeds, so a failed run keeps the previous baseline. \
+            Nothing is stored, and an info line is logged, when the file is absent. \
+            With a remote task runner, capture it with `outputFiles` (for example `target/sources.json`)."""
+    )
+    @PluginProperty(group = "destination")
+    protected KvStoreManifest storeSources;
+
+    @Schema(
+        title = "Load sources",
+        description = """
+            Fetches an existing `sources.json` from the KV Store and writes it to `.kestra-state/sources.json` (under `projectDir` when set) before running commands. \
+            Pass `--state .kestra-state` to dbt to use it with `source_status:fresher`. A warning is logged if the key is absent."""
+    )
+    @PluginProperty(group = "advanced")
+    protected KvStoreManifest loadSources;
 
     @Schema(
         title = "dbt log format",
@@ -555,7 +643,21 @@ public class DbtCLI extends AbstractExecScript implements RunnableTask<DbtCLI.Ou
                 KVStore loadManifestKvStore = runContext.namespaceKv(
                     runContext.render(this.getLoadManifest().getNamespace()).as(String.class).orElseThrow()
                 );
-                fetchAndStoreManifestIfExists(runContext, loadManifestKvStore, projectWorkingDirectory);
+                loadArtifact(
+                    runContext, loadManifestKvStore, this.getLoadManifest(), "loadManifest", "manifest.json",
+                    projectWorkingDirectory.resolve(TARGET_DIR + "/manifest.json"),
+                    projectWorkingDirectory.resolve(STATE_DIR + "/manifest.json")
+                );
+            }
+
+            if (this.getLoadSources() != null) {
+                KVStore loadSourcesKvStore = runContext.namespaceKv(
+                    runContext.render(this.getLoadSources().getNamespace()).as(String.class).orElseThrow()
+                );
+                loadArtifact(
+                    runContext, loadSourcesKvStore, this.getLoadSources(), "loadSources", "sources.json",
+                    projectWorkingDirectory.resolve(STATE_DIR + "/sources.json")
+                );
             }
 
             String profilesString = runContext.render(profiles).as(String.class).orElse(null);
@@ -572,6 +674,8 @@ public class DbtCLI extends AbstractExecScript implements RunnableTask<DbtCLI.Ou
             if (rEngine == Engine.FUSION && rCommands.stream().anyMatch(command -> command.contains("--partial-parse") || command.contains("--no-partial-parse"))) {
                 logger.warn("The '--partial-parse' and '--no-partial-parse' flags are not supported by the FUSION engine and will be silently ignored by dbt.");
             }
+
+            warnIfStateTargetsTargetDir(runContext, rCommands, rProjectDir.orElse(null));
 
             LogFormat rLogFormat = runContext.render(this.logFormat).as(LogFormat.class).orElseThrow();
 
@@ -630,6 +734,7 @@ public class DbtCLI extends AbstractExecScript implements RunnableTask<DbtCLI.Ou
             }
 
             var graph = parseRunResults(runContext, projectWorkingDirectory, runResults, storeManifestKvStore, loggedStatuses);
+            storeSourcesIfPresent(runContext, projectWorkingDirectory, runResults);
             return output(runResults, graph, hasWarning.get(), rOutputCompiledSql);
         } finally {
             if (alerter != null) {
@@ -715,25 +820,80 @@ public class DbtCLI extends AbstractExecScript implements RunnableTask<DbtCLI.Ou
         return ModelGraph.merge(fromLogs, runResult);
     }
 
-    private void fetchAndStoreManifestIfExists(RunContext runContext, KVStore loadManifestKvStore, Path projectWorkingDirectory)
+    private void loadArtifact(RunContext runContext, KVStore kvStore, KvStoreManifest source, String propertyName, String artifactName, Path... targetFiles)
         throws IOException, ResourceExpiredException, IllegalVariableEvaluationException {
-        Optional<KVValue> manifestValue = loadManifestKvStore.getValue(runContext.render(this.getLoadManifest().getKey()).as(String.class).get());
+        var rKey = runContext.render(source.getKey()).as(String.class)
+            .orElseThrow(() -> new IllegalArgumentException("`" + propertyName + ".key` must not be empty."));
+        Optional<KVValue> artifactValue = kvStore.getValue(rKey);
 
-        if (manifestValue.isEmpty() || manifestValue.get().value() == null || StringUtils.isBlank(manifestValue.get().value().toString())) {
-            runContext.logger().warn("Property `loadManifest` has been used but no manifest has been found in the KV Store.");
+        if (artifactValue.isEmpty() || artifactValue.get().value() == null || StringUtils.isBlank(artifactValue.get().value().toString())) {
+            runContext.logger().warn(
+                "Property `{}` has been used but no {} has been found in the KV Store under key '{}'. dbt state selectors that need it will fail on this run.",
+                propertyName, artifactName, rKey
+            );
             return;
         }
-        var value = manifestValue.get().value();
-        var manifestContent = value instanceof String manifestAsString
-            ? manifestAsString
-            : JacksonMapper.ofJson().writeValueAsString(value);
+        var value = artifactValue.get().value();
+        var content = value instanceof String valueAsString
+            ? valueAsString
+            : STATE_MAPPER.writeValueAsString(value);
 
-        var manifestFile = new File(projectWorkingDirectory.toString(), "target/manifest.json");
-        FileUtils.writeStringToFile(
-            manifestFile,
-            manifestContent,
-            StandardCharsets.UTF_8
-        );
+        for (var targetFile : targetFiles) {
+            FileUtils.writeStringToFile(targetFile.toFile(), content, StandardCharsets.UTF_8);
+        }
+    }
+
+    private void storeSourcesIfPresent(RunContext runContext, Path projectWorkingDirectory, ScriptOutput run)
+        throws IllegalVariableEvaluationException, IOException {
+        if (this.getStoreSources() == null) {
+            return;
+        }
+
+        var sourcesFile = projectWorkingDirectory.resolve(TARGET_DIR + "/sources.json").toFile();
+        DbtArtifacts.restoreIfCaptured(runContext, sourcesFile, run.getOutputFiles());
+        if (!sourcesFile.exists()) {
+            runContext.logger().info("No `target/sources.json` found (is `dbt source freshness` part of `commands`?), nothing stored for `storeSources`.");
+            return;
+        }
+
+        var kvStore = runContext.namespaceKv(runContext.render(this.getStoreSources().getNamespace()).as(String.class).orElseThrow());
+        var rKey = runContext.render(this.getStoreSources().getKey()).as(String.class)
+            .orElseThrow(() -> new IllegalArgumentException("`storeSources.key` must not be empty."));
+        kvStore.put(rKey, new KVValueAndMetadata(null, JacksonMapper.toObject(Files.readString(sourcesFile.toPath()))));
+    }
+
+    private static void warnIfStateTargetsTargetDir(RunContext runContext, List<String> commands, String projectDir) {
+        var targetPaths = new HashSet<>(List.of(TARGET_DIR));
+        if (projectDir != null) {
+            targetPaths.add(normalizeStatePath(projectDir + "/" + TARGET_DIR));
+        }
+
+        for (var command : commands) {
+            if (!command.startsWith("dbt")) {
+                continue;
+            }
+            var tokens = command.trim().split("\\s+");
+            for (var i = 0; i < tokens.length; i++) {
+                String statePath = null;
+                if (tokens[i].equals("--state") && i + 1 < tokens.length) {
+                    statePath = tokens[i + 1];
+                } else if (tokens[i].startsWith("--state=")) {
+                    statePath = tokens[i].substring("--state=".length());
+                }
+                if (statePath != null && targetPaths.contains(normalizeStatePath(statePath))) {
+                    runContext.logger().warn(
+                        "`--state {}` points to dbt's own `target` directory, which dbt overwrites during the run. Use `--state {}`: `loadManifest` and `loadSources` write their files there.",
+                        statePath, STATE_DIR
+                    );
+                    return;
+                }
+            }
+        }
+    }
+
+    private static String normalizeStatePath(String path) {
+        var unquoted = path.replaceAll("^[\"']|[\"']$", "");
+        return Path.of(unquoted).normalize().toString();
     }
 
     @SuperBuilder
@@ -765,11 +925,11 @@ public class DbtCLI extends AbstractExecScript implements RunnableTask<DbtCLI.Ou
     @Getter
     public static class KvStoreManifest {
         @NotNull
-        @Schema(title = "Key", description = "KV store key containing the manifest.json")
+        @Schema(title = "Key", description = "KV store key holding the dbt artifact (`manifest.json` or `sources.json`)")
         Property<String> key;
 
         @NotNull
-        @Schema(title = "Namespace", description = "KV store namespace containing the manifest.json")
+        @Schema(title = "Namespace", description = "KV store namespace holding the dbt artifact (`manifest.json` or `sources.json`)")
         Property<String> namespace;
     }
 

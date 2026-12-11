@@ -40,6 +40,13 @@ class RunnerTest {
     }
 
     @Test
+    @ExecuteFlow("sanity-checks/dbt_cli_sources_state_test.yaml")
+    void sourcesState(Execution execution) {
+        // run 2 selects no node, which dbt reports as a warning
+        assertThat(execution.getState().getCurrent(), anyOf(is(State.Type.SUCCESS), is(State.Type.WARNING)));
+    }
+
+    @Test
     @ExecuteFlow("sanity-checks/dbt_cli_fusion_test.yaml")
     void fusionEngine(Execution execution) {
         assertThat(execution.getState().getCurrent(), is(State.Type.SUCCESS));
