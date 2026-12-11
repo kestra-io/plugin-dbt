@@ -604,10 +604,13 @@ class DbtCLITest {
             .storeSources(kv(key))
             .build();
         var runContext = TestsUtils.mockRunContext(runContextFactory, task, Map.of());
+        var logs = captureLogs();
 
         assertThrows(RunnableTaskException.class, () -> task.run(runContext));
 
         assertThat(kvStore(runContext).get(key).isPresent(), is(false));
+        TestsUtils.awaitLog(logs, l -> l.getMessage().contains("Run failed: `sources.json` not stored"));
+        assertThat(logs.stream().anyMatch(l -> l.getMessage().contains("Run failed: `sources.json` not stored") && l.getLevel() == Level.INFO), is(true));
     }
 
     @Test
@@ -708,7 +711,7 @@ class DbtCLITest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"--state target", "--state ./target", "--state=target/", "--state proj/target"})
+    @ValueSource(strings = {"--state target", "--state ./target", "--state=target/", "--state proj/target", "--state ./dev --target-path ./dev", "--state=dev --target-path=./dev"})
     void run_withStateTargetingTargetDirectory_shouldWarn(String stateFlag) throws Exception {
         var task = processTask("dbt build " + stateFlag).beforeCommands(FAKE_DBT_BEFORE).projectDir(Property.ofValue("proj")).build();
         var runContext = TestsUtils.mockRunContext(runContextFactory, task, Map.of());
@@ -718,6 +721,18 @@ class DbtCLITest {
 
         TestsUtils.awaitLog(logs, l -> l.getMessage().contains("points to dbt's own `target` directory"));
         assertThat(logs.stream().anyMatch(l -> l.getMessage().contains("--state .kestra-state") && l.getLevel() == Level.WARN), is(true));
+    }
+
+    @Test
+    void run_withStateAndDifferentTargetPath_shouldNotWarn() throws Exception {
+        var task = processTask("dbt build --state ./target --target-path ./dev", "echo done-marker").beforeCommands(FAKE_DBT_BEFORE).build();
+        var runContext = TestsUtils.mockRunContext(runContextFactory, task, Map.of());
+        var logs = captureLogs();
+
+        task.run(runContext);
+
+        TestsUtils.awaitLog(logs, l -> l.getMessage().contains("done-marker"));
+        assertThat(logs.stream().anyMatch(l -> l.getMessage().contains("points to dbt's own `target` directory")), is(false));
     }
 
     @Test

@@ -729,6 +729,10 @@ public class DbtCLI extends AbstractExecScript implements RunnableTask<DbtCLI.Ou
                     ? so
                     : ScriptOutput.builder().exitCode(1).outputFiles(new HashMap<>()).build();
 
+                if (this.getStoreSources() != null) {
+                    logger.info("Run failed: `sources.json` not stored, so the previous baseline in the KV Store is kept.");
+                }
+
                 var failedGraph = parseRunResults(runContext, projectWorkingDirectory, runResults, storeManifestKvStore, loggedStatuses);
                 throw new RunnableTaskException(e.getMessage(), output(runResults, failedGraph, hasWarning.get(), rOutputCompiledSql));
             }
@@ -862,33 +866,42 @@ public class DbtCLI extends AbstractExecScript implements RunnableTask<DbtCLI.Ou
         kvStore.put(rKey, new KVValueAndMetadata(null, JacksonMapper.toObject(Files.readString(sourcesFile.toPath()))));
     }
 
+    // Command-line only: `DBT_TARGET_PATH` and `target-path` in `dbt_project.yml` are not read.
     private static void warnIfStateTargetsTargetDir(RunContext runContext, List<String> commands, String projectDir) {
-        var targetPaths = new HashSet<>(List.of(TARGET_DIR));
-        if (projectDir != null) {
-            targetPaths.add(normalizeStatePath(projectDir + "/" + TARGET_DIR));
-        }
-
         for (var command : commands) {
             if (!command.startsWith("dbt")) {
                 continue;
             }
             var tokens = command.trim().split("\\s+");
-            for (var i = 0; i < tokens.length; i++) {
-                String statePath = null;
-                if (tokens[i].equals("--state") && i + 1 < tokens.length) {
-                    statePath = tokens[i + 1];
-                } else if (tokens[i].startsWith("--state=")) {
-                    statePath = tokens[i].substring("--state=".length());
-                }
-                if (statePath != null && targetPaths.contains(normalizeStatePath(statePath))) {
-                    runContext.logger().warn(
-                        "`--state {}` points to dbt's own `target` directory, which dbt overwrites during the run. Use `--state {}`: `loadManifest` and `loadSources` write their files there.",
-                        statePath, STATE_DIR
-                    );
-                    return;
-                }
+            var statePath = flagValue(tokens, "--state");
+            if (statePath == null) {
+                continue;
+            }
+            var targetPath = Optional.ofNullable(flagValue(tokens, "--target-path")).orElse(TARGET_DIR);
+            var effectiveTargets = new HashSet<>(List.of(normalizeStatePath(targetPath)));
+            if (projectDir != null) {
+                effectiveTargets.add(normalizeStatePath(projectDir + "/" + targetPath));
+            }
+            if (effectiveTargets.contains(normalizeStatePath(statePath))) {
+                runContext.logger().warn(
+                    "`--state {}` points to dbt's own `target` directory, which dbt overwrites during the run. Use `--state {}`: `loadManifest` and `loadSources` write their files there.",
+                    statePath, STATE_DIR
+                );
+                return;
             }
         }
+    }
+
+    private static String flagValue(String[] tokens, String flag) {
+        for (var i = 0; i < tokens.length; i++) {
+            if (tokens[i].equals(flag) && i + 1 < tokens.length) {
+                return tokens[i + 1];
+            }
+            if (tokens[i].startsWith(flag + "=")) {
+                return tokens[i].substring(flag.length() + 1);
+            }
+        }
+        return null;
     }
 
     private static String normalizeStatePath(String path) {
