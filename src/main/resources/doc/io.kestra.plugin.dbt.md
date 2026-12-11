@@ -12,7 +12,7 @@ All CLI tasks run in a container defined by `containerImage`. Use an image from 
 
 ## Tasks
 
-`DbtCLI` is the primary task and runs any dbt CLI command. For state-based selection across runs, `storeManifest` and `loadManifest` persist `manifest.json` to and from the Kestra KV Store. Dedicated per-command tasks (`Run`, `Test`, `Seed`, `Build`, and others) also exist but are **deprecated** — use `DbtCLI` with the corresponding dbt command (for example `commands: ["dbt build"]`) instead.
+`DbtCLI` is the primary task and runs any dbt CLI command. For state-based selection across runs, `storeManifest`/`loadManifest` and `storeSources`/`loadSources` persist `manifest.json` and `sources.json` to and from the Kestra KV Store. The loaded files are written to `.kestra-state/` (under `projectDir` when set), so pass `--state .kestra-state` to dbt, for example `dbt build --select "state:modified+ source_status:fresher+" --state .kestra-state`. `sources.json` is stored only when the run succeeds. Dedicated per-command tasks (`Run`, `Test`, `Seed`, `Build`, and others) also exist but are **deprecated** — use `DbtCLI` with the corresponding dbt command (for example `commands: ["dbt build"]`) instead.
 
 Set `alertWebhook.url` (typically `{{ secret('SLACK_WEBHOOK') }}`) to get a near-real-time POST for every distinct WARN/ERROR dbt log line as the run happens, instead of waiting for the task to finish — useful for long `dbt build` runs where you want to know about a failing test or model as soon as it happens. It requires `logFormat: JSON` (the default). Alerts are deduplicated per node and capped per run; a slow or unreachable webhook never fails or delays the task, it is purely best-effort. Set `alertWebhook.level: ERROR` to only alert on errors.
 

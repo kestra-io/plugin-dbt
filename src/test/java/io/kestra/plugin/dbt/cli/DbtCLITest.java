@@ -8,6 +8,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
@@ -15,13 +16,17 @@ import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.slf4j.event.Level;
 
 import com.github.tomakehurst.wiremock.junit5.WireMockTest;
 
 import io.kestra.core.junit.annotations.KestraTest;
+import io.kestra.core.models.executions.LogEntry;
 import io.kestra.core.models.flows.State;
 import io.kestra.core.models.property.Property;
 import io.kestra.core.models.tasks.RunnableTaskException;
+import io.kestra.core.queues.DispatchQueueInterface;
 import io.kestra.core.runners.RunContext;
 import io.kestra.core.runners.RunContextFactory;
 import io.kestra.core.serializers.JacksonMapper;
@@ -47,6 +52,9 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 class DbtCLITest {
     @Inject
     private RunContextFactory runContextFactory;
+
+    @Inject
+    private DispatchQueueInterface<LogEntry> logQueue;
 
     private static final String FLOW_NAMESPACE = "{{ flow.namespace }}";
 
@@ -540,5 +548,213 @@ class DbtCLITest {
         // run_results.json stays the source of truth for the nodes it has
         assertThat(statuses, is(Map.of("seed.shop.raw_orders", "success", "model.shop.orders", "error", "test.shop.unique_orders_id", "pass")));
         assertThat(DbtCLI.withLoggedStatuses(lastCommand, Map.of()), is(lastCommand));
+    }
+
+    private static final String SOURCES = "{\"results\":[{\"unique_id\":\"source.shop.raw.orders\",\"status\":\"pass\"}]}";
+
+    // A shell function stands in for dbt so these tests need neither dbt nor a warehouse.
+    private static final String FAKE_DBT = "dbt() { echo \"$*\" >> dbt_calls.txt; env | grep '^DBT_' >> dbt_env.txt || true; }";
+
+    private static final Property<List<String>> FAKE_DBT_BEFORE = Property.ofValue(List.of(FAKE_DBT));
+
+    private static DbtCLI.KvStoreManifest kv(String key) {
+        return DbtCLI.KvStoreManifest.builder()
+            .key(Property.ofValue(key))
+            .namespace(Property.ofExpression(FLOW_NAMESPACE))
+            .build();
+    }
+
+    private static DbtCLI.DbtCLIBuilder<?, ?> processTask(String... commands) {
+        return DbtCLI.builder()
+            .id(IdUtils.create())
+            .type(DbtCLI.class.getName())
+            .taskRunner(Process.instance())
+            .commands(Property.ofValue(List.of(commands)));
+    }
+
+    private KVStore kvStore(RunContext runContext) throws Exception {
+        return runContext.namespaceKv(runContext.render(FLOW_NAMESPACE));
+    }
+
+    private List<LogEntry> captureLogs() {
+        List<LogEntry> logs = new CopyOnWriteArrayList<>();
+        logQueue.addListener(logs::add);
+        return logs;
+    }
+
+    @Test
+    void run_withStoreSources_shouldStoreSourcesAfterSuccess() throws Exception {
+        var key = IdUtils.create() + "_sources.json";
+        var task = processTask("mkdir -p target", "echo '" + SOURCES + "' > target/sources.json")
+            .storeSources(kv(key))
+            .build();
+        var runContext = TestsUtils.mockRunContext(runContextFactory, task, Map.of());
+
+        var output = task.run(runContext);
+
+        assertThat(output.getExitCode(), is(0));
+        var stored = (Map<String, Object>) kvStore(runContext).getValue(key).orElseThrow().value();
+        assertThat(((List<Map<String, Object>>) stored.get("results")).getFirst().get("status"), is("pass"));
+    }
+
+    @Test
+    void run_withStoreSourcesAndFailure_shouldNotStoreSources() throws Exception {
+        var key = IdUtils.create() + "_sources.json";
+        var task = processTask("mkdir -p target", "echo '" + SOURCES + "' > target/sources.json", "exit 1")
+            .storeSources(kv(key))
+            .build();
+        var runContext = TestsUtils.mockRunContext(runContextFactory, task, Map.of());
+        var logs = captureLogs();
+
+        assertThrows(RunnableTaskException.class, () -> task.run(runContext));
+
+        assertThat(kvStore(runContext).get(key).isPresent(), is(false));
+        TestsUtils.awaitLog(logs, l -> l.getMessage().contains("Run failed: `sources.json` not stored"));
+        assertThat(logs.stream().anyMatch(l -> l.getMessage().contains("Run failed: `sources.json` not stored") && l.getLevel() == Level.INFO), is(true));
+    }
+
+    @Test
+    void run_withStoreSourcesAndNoSourcesFile_shouldStoreNothingAndLogInfo() throws Exception {
+        var key = IdUtils.create() + "_sources.json";
+        var task = processTask("echo no freshness run").storeSources(kv(key)).build();
+        var runContext = TestsUtils.mockRunContext(runContextFactory, task, Map.of());
+        var logs = captureLogs();
+
+        var output = task.run(runContext);
+
+        assertThat(output.getExitCode(), is(0));
+        assertThat(kvStore(runContext).get(key).isPresent(), is(false));
+        TestsUtils.awaitLog(logs, l -> l.getMessage().contains("nothing stored for `storeSources`"));
+        assertThat(logs.stream().anyMatch(l -> l.getMessage().contains("nothing stored for `storeSources`") && l.getLevel() == Level.INFO), is(true));
+    }
+
+    @Test
+    void run_withLoadSources_shouldWriteSourcesInStateDirectory() throws Exception {
+        var key = IdUtils.create() + "_sources.json";
+        var task = processTask("test -f proj/.kestra-state/sources.json", "grep -q source.shop.raw.orders proj/.kestra-state/sources.json", "test ! -e proj/target/sources.json")
+            .projectDir(Property.ofValue("proj"))
+            .loadSources(kv(key))
+            .build();
+        var runContext = TestsUtils.mockRunContext(runContextFactory, task, Map.of());
+        kvStore(runContext).put(key, new KVValueAndMetadata(null, JacksonMapper.toObject(SOURCES)));
+
+        var output = task.run(runContext);
+
+        assertThat(output.getExitCode(), is(0));
+    }
+
+    @Test
+    void run_withLoadManifest_shouldWriteTargetAndStateDirectory() throws Exception {
+        var key = IdUtils.create() + "_manifest.json";
+        var manifest = "{\"metadata\":{\"project_name\":\"shop\"},\"nodes\":{},\"sources\":{\"source.shop.raw.orders\":{\"freshness\":{\"error_after\":{\"count\":null}}}}}";
+        var task = processTask("test -f proj/target/manifest.json", "cmp proj/target/manifest.json proj/.kestra-state/manifest.json", "grep -q '\"count\":null' proj/.kestra-state/manifest.json")
+            .projectDir(Property.ofValue("proj"))
+            .loadManifest(kv(key))
+            .build();
+        var runContext = TestsUtils.mockRunContext(runContextFactory, task, Map.of());
+        kvStore(runContext).put(key, new KVValueAndMetadata(null, JacksonMapper.toObject(manifest)));
+
+        var output = task.run(runContext);
+
+        assertThat(output.getExitCode(), is(0));
+    }
+
+    @Test
+    void run_withLoadKeysMissing_shouldWarnAndNotFail() throws Exception {
+        var task = processTask("echo ok")
+            .loadManifest(kv(IdUtils.create() + "_manifest.json"))
+            .loadSources(kv(IdUtils.create() + "_sources.json"))
+            .build();
+        var runContext = TestsUtils.mockRunContext(runContextFactory, task, Map.of());
+        var logs = captureLogs();
+
+        var output = task.run(runContext);
+
+        assertThat(output.getExitCode(), is(0));
+        TestsUtils.awaitLog(logs, l -> l.getMessage().contains("`loadSources` has been used"));
+        TestsUtils.awaitLog(logs, l -> l.getMessage().contains("`loadManifest` has been used"));
+        assertThat(
+            logs.stream().filter(l -> l.getMessage().contains("will fail on this run")).filter(l -> l.getLevel() == Level.WARN).count(),
+            is(2L)
+        );
+    }
+
+    @Test
+    void run_withStateProperties_shouldNotChangeCommandsOrEnvironment() throws Exception {
+        var commands = new String[] {
+            "dbt source freshness",
+            "dbt build --select \"state:modified+ source_status:fresher+\" --state .kestra-state"
+        };
+        var plain = processTask(commands).beforeCommands(FAKE_DBT_BEFORE).build();
+        var plainContext = TestsUtils.mockRunContext(runContextFactory, plain, Map.of());
+        plain.run(plainContext);
+
+        var manifestKey = IdUtils.create() + "_manifest.json";
+        var sourcesKey = IdUtils.create() + "_sources.json";
+        var withState = processTask(commands)
+            .beforeCommands(FAKE_DBT_BEFORE)
+            .loadManifest(kv(manifestKey))
+            .loadSources(kv(sourcesKey))
+            .storeManifest(kv(manifestKey))
+            .storeSources(kv(sourcesKey))
+            .build();
+        var stateContext = TestsUtils.mockRunContext(runContextFactory, withState, Map.of());
+        kvStore(stateContext).put(manifestKey, new KVValueAndMetadata(null, JacksonMapper.toObject("{\"metadata\":{\"project_name\":\"shop\"},\"nodes\":{}}")));
+        kvStore(stateContext).put(sourcesKey, new KVValueAndMetadata(null, JacksonMapper.toObject(SOURCES)));
+        withState.run(stateContext);
+
+        var plainCalls = Files.readString(plainContext.workingDir().path().resolve("dbt_calls.txt"));
+        assertThat(plainCalls, containsString("--state .kestra-state"));
+        assertThat(Files.readString(stateContext.workingDir().path().resolve("dbt_calls.txt")), is(plainCalls));
+        assertThat(Files.readString(plainContext.workingDir().path().resolve("dbt_env.txt")), is(emptyString()));
+        assertThat(Files.readString(stateContext.workingDir().path().resolve("dbt_env.txt")), is(emptyString()));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"--state target", "--state ./target", "--state=target/", "--state proj/target", "--state ./dev --target-path ./dev", "--state=dev --target-path=./dev"})
+    void run_withStateTargetingTargetDirectory_shouldWarn(String stateFlag) throws Exception {
+        var task = processTask("dbt build " + stateFlag).beforeCommands(FAKE_DBT_BEFORE).projectDir(Property.ofValue("proj")).build();
+        var runContext = TestsUtils.mockRunContext(runContextFactory, task, Map.of());
+        var logs = captureLogs();
+
+        task.run(runContext);
+
+        TestsUtils.awaitLog(logs, l -> l.getMessage().contains("points to dbt's own `target` directory"));
+        assertThat(logs.stream().anyMatch(l -> l.getMessage().contains("--state .kestra-state") && l.getLevel() == Level.WARN), is(true));
+    }
+
+    @Test
+    void run_withStateAndDifferentTargetPath_shouldNotWarn() throws Exception {
+        var task = processTask("dbt build --state ./target --target-path ./dev", "echo done-marker").beforeCommands(FAKE_DBT_BEFORE).build();
+        var runContext = TestsUtils.mockRunContext(runContextFactory, task, Map.of());
+        var logs = captureLogs();
+
+        task.run(runContext);
+
+        TestsUtils.awaitLog(logs, l -> l.getMessage().contains("done-marker"));
+        assertThat(logs.stream().anyMatch(l -> l.getMessage().contains("points to dbt's own `target` directory")), is(false));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"../..", "../outside", "/tmp/outside"})
+    void run_withProjectDirOutsideWorkingDirectory_shouldBeRejected(String projectDir) throws Exception {
+        var task = processTask("echo ok").projectDir(Property.ofValue(projectDir)).build();
+        var runContext = TestsUtils.mockRunContext(runContextFactory, task, Map.of());
+
+        var exception = assertThrows(IllegalArgumentException.class, () -> task.run(runContext));
+
+        assertThat(exception.getMessage(), containsString("`projectDir`"));
+    }
+
+    @Test
+    void run_withStateInStateDirectory_shouldNotWarn() throws Exception {
+        var task = processTask("dbt build --state .kestra-state", "echo done-marker").beforeCommands(FAKE_DBT_BEFORE).build();
+        var runContext = TestsUtils.mockRunContext(runContextFactory, task, Map.of());
+        var logs = captureLogs();
+
+        task.run(runContext);
+
+        TestsUtils.awaitLog(logs, l -> l.getMessage().contains("done-marker"));
+        assertThat(logs.stream().anyMatch(l -> l.getMessage().contains("points to dbt's own `target` directory")), is(false));
     }
 }
