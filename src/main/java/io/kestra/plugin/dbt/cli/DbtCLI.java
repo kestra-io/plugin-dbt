@@ -232,8 +232,7 @@ import lombok.extern.jackson.Jacksonized;
                 inputs:
                   - id: dbt_command
                     type: SELECT
-                    allowCustomValue: true
-                    defaults: dbt build --project-dir dbt --target prod
+                    defaults: dbt build --target prod
                     values:
                       - dbt build --target prod
                       - dbt build --target prod --select state:modified+ --defer --state .kestra-state
@@ -301,7 +300,6 @@ import lombok.extern.jackson.Jacksonized;
                 inputs:
                   - id: dbt_command
                     type: SELECT
-                    allowCustomValue: true
                     defaults: dbt build --target prod
                     values:
                       - dbt build --target prod
