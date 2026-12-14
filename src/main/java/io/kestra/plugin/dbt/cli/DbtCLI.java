@@ -30,6 +30,7 @@ import io.kestra.core.models.tasks.runners.TaskRunner;
 import io.kestra.core.runners.RunContext;
 import io.kestra.core.serializers.JacksonMapper;
 import io.kestra.core.storages.kv.KVStore;
+import io.kestra.core.storages.kv.KVValue;
 import io.kestra.core.storages.kv.KVValueAndMetadata;
 import io.kestra.plugin.dbt.ModelGraph;
 import io.kestra.plugin.dbt.ResultParser;
@@ -640,7 +641,7 @@ public class DbtCLI extends AbstractExecScript implements RunnableTask<DbtCLI.Ou
 
             var rProjectDir = runContext.render(projectDir).as(String.class);
             var projectWorkingDirectory = rProjectDir.isPresent()
-                ? resolveProjectDir(runContext, commandsWrapper.getWorkingDirectory(), rProjectDir.get())
+                ? resolveProjectDir(commandsWrapper.getWorkingDirectory(), rProjectDir.get())
                 : commandsWrapper.getWorkingDirectory();
 
             logger.info("dbt project working directory: {}", projectWorkingDirectory);
@@ -825,14 +826,13 @@ public class DbtCLI extends AbstractExecScript implements RunnableTask<DbtCLI.Ou
         return ModelGraph.merge(fromLogs, runResult);
     }
 
-    private static Path resolveProjectDir(RunContext runContext, Path workingDirectory, String dir) throws IOException {
+    private static Path resolveProjectDir(Path workingDirectory, String dir) throws IOException {
         var normalizedWorkingDirectory = workingDirectory.normalize();
-        // The lexical check comes first: `WorkingDir.resolve` rejects an escaping path with its own message
         var message = "`projectDir` must be a relative path inside the task working directory, without symbolic links leaving it, got '%s'.".formatted(dir);
-        if (Path.of(dir).isAbsolute() || !normalizedWorkingDirectory.resolve(dir).normalize().startsWith(normalizedWorkingDirectory)) {
+        var resolved = normalizedWorkingDirectory.resolve(dir).normalize();
+        if (Path.of(dir).isAbsolute() || !resolved.startsWith(normalizedWorkingDirectory)) {
             throw new IllegalArgumentException(message);
         }
-        var resolved = runContext.workingDir().resolve(Path.of(dir));
         if (!DbtArtifacts.isInsideWorkingDir(normalizedWorkingDirectory, resolved)) {
             throw new IllegalArgumentException(message);
         }
@@ -855,7 +855,7 @@ public class DbtCLI extends AbstractExecScript implements RunnableTask<DbtCLI.Ou
         throws IOException, ResourceExpiredException, IllegalVariableEvaluationException {
         var kvStore = namespaceKv(runContext, source, propertyName);
         var rKey = renderKey(runContext, source, propertyName);
-        var value = kvStore.getValue(rKey).map(artifact -> artifact.value()).orElse(null);
+        var value = kvStore.getValue(rKey).map(KVValue::value).orElse(null);
 
         if (value == null || (value instanceof String text && text.isBlank()) || (value instanceof Map<?, ?> map && map.isEmpty())) {
             runContext.logger().warn(
