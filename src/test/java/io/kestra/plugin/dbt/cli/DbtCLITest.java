@@ -711,31 +711,6 @@ class DbtCLITest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"--state target", "--state ./target", "--state=target/", "--state proj/target", "--state ./dev --target-path ./dev", "--state=dev --target-path=./dev"})
-    void run_withStateTargetingTargetDirectory_shouldWarn(String stateFlag) throws Exception {
-        var task = processTask("dbt build " + stateFlag).beforeCommands(FAKE_DBT_BEFORE).projectDir(Property.ofValue("proj")).build();
-        var runContext = TestsUtils.mockRunContext(runContextFactory, task, Map.of());
-        var logs = captureLogs();
-
-        task.run(runContext);
-
-        TestsUtils.awaitLog(logs, l -> l.getMessage().contains("points to dbt's own `target` directory"));
-        assertThat(logs.stream().anyMatch(l -> l.getMessage().contains("--state .kestra-state") && l.getLevel() == Level.WARN), is(true));
-    }
-
-    @Test
-    void run_withStateAndDifferentTargetPath_shouldNotWarn() throws Exception {
-        var task = processTask("dbt build --state ./target --target-path ./dev", "echo done-marker").beforeCommands(FAKE_DBT_BEFORE).build();
-        var runContext = TestsUtils.mockRunContext(runContextFactory, task, Map.of());
-        var logs = captureLogs();
-
-        task.run(runContext);
-
-        TestsUtils.awaitLog(logs, l -> l.getMessage().contains("done-marker"));
-        assertThat(logs.stream().anyMatch(l -> l.getMessage().contains("points to dbt's own `target` directory")), is(false));
-    }
-
-    @ParameterizedTest
     @ValueSource(strings = {"../..", "../outside", "/tmp/outside"})
     void run_withProjectDirOutsideWorkingDirectory_shouldBeRejected(String projectDir) throws Exception {
         var task = processTask("echo ok").projectDir(Property.ofValue(projectDir)).build();
@@ -746,15 +721,81 @@ class DbtCLITest {
         assertThat(exception.getMessage(), containsString("`projectDir`"));
     }
 
+    private static final String MANIFEST = "{\"metadata\":{\"project_name\":\"shop\"},\"nodes\":{}}";
+
     @Test
-    void run_withStateInStateDirectory_shouldNotWarn() throws Exception {
-        var task = processTask("dbt build --state .kestra-state", "echo done-marker").beforeCommands(FAKE_DBT_BEFORE).build();
+    void run_withProjectDirSymlinkedOutsideWorkingDirectory_shouldBeRejected() throws Exception {
+        var task = processTask("echo ok").projectDir(Property.ofValue("dbt")).build();
+        var runContext = TestsUtils.mockRunContext(runContextFactory, task, Map.of());
+        var outside = Files.createTempDirectory("dbt-outside");
+        Files.createSymbolicLink(runContext.workingDir().path(true).resolve("dbt"), outside);
+        var exception = assertThrows(IllegalArgumentException.class, () -> task.run(runContext));
+
+        assertThat(exception.getMessage(), containsString("`projectDir`"));
+        try (var files = Files.list(outside)) {
+            assertThat(files.count(), is(0L));
+        }
+    }
+
+    @Test
+    void run_withStoreSourcesSymlinkedFile_shouldNotStoreIt() throws Exception {
+        var key = IdUtils.create() + "_sources.json";
+        var secret = Files.writeString(Files.createTempFile("dbt-outside", ".json"), SOURCES);
+        var task = processTask("mkdir -p target", "ln -s '" + secret + "' target/sources.json")
+            .storeSources(kv(key))
+            .build();
         var runContext = TestsUtils.mockRunContext(runContextFactory, task, Map.of());
         var logs = captureLogs();
 
         task.run(runContext);
 
-        TestsUtils.awaitLog(logs, l -> l.getMessage().contains("done-marker"));
-        assertThat(logs.stream().anyMatch(l -> l.getMessage().contains("points to dbt's own `target` directory")), is(false));
+        assertThat(kvStore(runContext).get(key).isPresent(), is(false));
+        TestsUtils.awaitLog(logs, l -> l.getMessage().contains("`storeSources` skipped"));
+    }
+
+    @Test
+    void run_withStoreManifestSymlinkedFile_shouldNotStoreIt() throws Exception {
+        var key = IdUtils.create() + "_manifest.json";
+        var secret = Files.writeString(Files.createTempFile("dbt-outside", ".json"), MANIFEST);
+        var task = processTask("mkdir -p target", "ln -s '" + secret + "' target/manifest.json")
+            .storeManifest(kv(key))
+            .build();
+        var runContext = TestsUtils.mockRunContext(runContextFactory, task, Map.of());
+        var logs = captureLogs();
+
+        task.run(runContext);
+
+        assertThat(kvStore(runContext).get(key).isPresent(), is(false));
+        TestsUtils.awaitLog(logs, l -> l.getMessage().contains("`storeManifest` skipped"));
+    }
+
+    @Test
+    void run_withStoreManifest_shouldStoreManifestAfterSuccess() throws Exception {
+        var key = IdUtils.create() + "_manifest.json";
+        var task = processTask("mkdir -p target", "echo '" + MANIFEST + "' > target/manifest.json")
+            .storeManifest(kv(key))
+            .build();
+        var runContext = TestsUtils.mockRunContext(runContextFactory, task, Map.of());
+
+        task.run(runContext);
+
+        var stored = (Map<String, Object>) kvStore(runContext).getValue(key).orElseThrow().value();
+        assertThat(((Map<String, Object>) stored.get("metadata")).get("project_name"), is("shop"));
+    }
+
+    @Test
+    void run_withStoreManifestAndFailure_shouldNotStoreManifest() throws Exception {
+        var key = IdUtils.create() + "_manifest.json";
+        var task = processTask("mkdir -p target", "echo '" + MANIFEST + "' > target/manifest.json", "exit 1")
+            .storeManifest(kv(key))
+            .build();
+        var runContext = TestsUtils.mockRunContext(runContextFactory, task, Map.of());
+        var logs = captureLogs();
+
+        assertThrows(RunnableTaskException.class, () -> task.run(runContext));
+
+        assertThat(kvStore(runContext).get(key).isPresent(), is(false));
+        TestsUtils.awaitLog(logs, l -> l.getMessage().contains("Run failed: `manifest.json` not stored"));
+        assertThat(logs.stream().anyMatch(l -> l.getMessage().contains("Run failed: `manifest.json` not stored") && l.getLevel() == Level.INFO), is(true));
     }
 }

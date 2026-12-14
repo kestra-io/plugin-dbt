@@ -4,6 +4,9 @@ import java.io.File;
 import java.io.IOException;
 import java.net.URI;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
+import java.nio.file.NoSuchFileException;
+import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.util.Map;
 
@@ -35,6 +38,22 @@ final class DbtArtifacts {
             Files.copy(is, artifactPath, StandardCopyOption.REPLACE_EXISTING);
         } catch (IOException | RuntimeException e) {
             runContext.logger().warn("Unable to restore the captured dbt artifact '{}', it will not be parsed", artifact.getName(), e);
+        }
+    }
+
+    /**
+     * Whether {@code path}, once symbolic links are followed, stays inside {@code workingDir}. Works on a path that does
+     * not exist yet by checking its deepest existing ancestor.
+     */
+    static boolean isInsideWorkingDir(Path workingDir, Path path) throws IOException {
+        var existing = path.toAbsolutePath().normalize();
+        while (!Files.exists(existing, LinkOption.NOFOLLOW_LINKS)) {
+            existing = existing.getParent();
+        }
+        try {
+            return existing.toRealPath().startsWith(workingDir.toRealPath());
+        } catch (NoSuchFileException dangling) {
+            return false;
         }
     }
 }
