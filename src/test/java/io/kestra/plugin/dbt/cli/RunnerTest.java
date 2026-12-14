@@ -40,6 +40,18 @@ class RunnerTest {
     }
 
     @Test
+    @ExecuteFlow("sanity-checks/dbt_cli_sources_state_test.yaml")
+    void sourcesState(Execution execution) {
+        assertThat(execution.findTaskRunsByTaskId("run_1_bootstrap").getFirst().getState().getCurrent(), is(State.Type.SUCCESS));
+        // run 2 selects no node, which dbt reports as a warning
+        assertThat(
+            execution.findTaskRunsByTaskId("run_2_nothing_changed").getFirst().getState().getCurrent(),
+            anyOf(is(State.Type.SUCCESS), is(State.Type.WARNING))
+        );
+        assertThat(execution.findTaskRunsByTaskId("run_3_new_rows").getFirst().getState().getCurrent(), is(State.Type.SUCCESS));
+    }
+
+    @Test
     @ExecuteFlow("sanity-checks/dbt_cli_fusion_test.yaml")
     void fusionEngine(Execution execution) {
         assertThat(execution.getState().getCurrent(), is(State.Type.SUCCESS));

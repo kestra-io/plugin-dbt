@@ -1,0 +1,135 @@
+id: dbt_cli_sources_state_test
+namespace: sanitychecks.plugin-dbt
+
+# Stored state drives the selection: run 1 bootstraps it, run 2 (nothing changed) must select no node,
+# run 3 (new rows in the source table) must rebuild only what sits downstream of the source.
+tasks:
+  - id: wd
+    type: io.kestra.plugin.core.flow.WorkingDirectory
+    inputFiles:
+      dbt/dbt_project.yml: |
+        name: 'my_dbt_project'
+        version: '1.0.0'
+        config-version: 2
+
+        profile: 'my_dbt_project'
+
+        model-paths: ["models"]
+        seed-paths: ["seeds"]
+
+        target-path: "target"
+
+        models:
+          my_dbt_project:
+            +materialized: table
+
+        seeds:
+          my_dbt_project:
+            orders:
+              +column_types:
+                loaded_at: timestamp
+      profiles.yml: |
+        my_dbt_project:
+          outputs:
+            dev:
+              type: duckdb
+              path: dbt.duckdb
+              threads: 4
+          target: dev
+      dbt/seeds/orders.csv: |
+        id,loaded_at
+        1,2024-01-01 00:00:00
+        2,2024-01-02 00:00:00
+      dbt/models/sources.yml: |
+        version: 2
+        sources:
+          - name: raw
+            schema: main
+            tables:
+              - name: orders
+                loaded_at_field: loaded_at
+                freshness:
+                  warn_after: {count: 1000000, period: day}
+      dbt/models/stg_orders.sql: |
+        select * from {% raw %}{{ source('raw', 'orders') }}{% endraw %}
+      dbt/models/orders_summary.sql: |
+        select count(*) as n from {% raw %}{{ ref('stg_orders') }}{% endraw %}
+      dbt/models/unrelated.sql: |
+        select 1 as id
+      check_results.py: |
+        import json
+        import sys
+
+        results = json.load(open("dbt/target/run_results.json"))["results"]
+        built = {result["unique_id"].split(".")[-1] for result in results}
+        expected = set(sys.argv[1:])
+        assert built == expected, f"expected {expected} to be built, got {built}"
+
+    tasks:
+      - id: run_1_bootstrap
+        type: io.kestra.plugin.dbt.cli.DbtCLI
+        taskRunner:
+          type: io.kestra.plugin.scripts.runner.docker.Docker
+          delete: true
+        containerImage: ghcr.io/kestra-io/dbt-duckdb:latest
+        projectDir: dbt
+        storeManifest:
+          namespace: "{{ flow.namespace }}"
+          key: "{{ execution.id }}_manifest.json"
+        storeSources:
+          namespace: "{{ flow.namespace }}"
+          key: "{{ execution.id }}_sources.json"
+        commands:
+          - dbt seed
+          - dbt source freshness
+          - dbt build
+
+      - id: run_2_nothing_changed
+        type: io.kestra.plugin.dbt.cli.DbtCLI
+        taskRunner:
+          type: io.kestra.plugin.scripts.runner.docker.Docker
+          delete: true
+        containerImage: ghcr.io/kestra-io/dbt-duckdb:latest
+        projectDir: dbt
+        loadManifest:
+          namespace: "{{ flow.namespace }}"
+          key: "{{ execution.id }}_manifest.json"
+        loadSources:
+          namespace: "{{ flow.namespace }}"
+          key: "{{ execution.id }}_sources.json"
+        storeManifest:
+          namespace: "{{ flow.namespace }}"
+          key: "{{ execution.id }}_manifest.json"
+        storeSources:
+          namespace: "{{ flow.namespace }}"
+          key: "{{ execution.id }}_sources.json"
+        commands:
+          - dbt source freshness
+          - 'dbt build --select "state:modified+ source_status:fresher+" --state .kestra-state'
+          - python3 check_results.py
+
+      - id: run_3_new_rows
+        type: io.kestra.plugin.dbt.cli.DbtCLI
+        taskRunner:
+          type: io.kestra.plugin.scripts.runner.docker.Docker
+          delete: true
+        containerImage: ghcr.io/kestra-io/dbt-duckdb:latest
+        projectDir: dbt
+        loadManifest:
+          namespace: "{{ flow.namespace }}"
+          key: "{{ execution.id }}_manifest.json"
+        loadSources:
+          namespace: "{{ flow.namespace }}"
+          key: "{{ execution.id }}_sources.json"
+        storeManifest:
+          namespace: "{{ flow.namespace }}"
+          key: "{{ execution.id }}_manifest.json"
+        storeSources:
+          namespace: "{{ flow.namespace }}"
+          key: "{{ execution.id }}_sources.json"
+        commands:
+          - echo '3,2024-02-01 00:00:00' >> dbt/seeds/orders.csv
+          - dbt seed
+          - dbt source freshness
+          - 'dbt build --select "state:modified+ source_status:fresher+" --state .kestra-state'
+          - python3 check_results.py orders stg_orders orders_summary
