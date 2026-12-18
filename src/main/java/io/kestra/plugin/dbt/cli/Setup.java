@@ -3,6 +3,7 @@ package io.kestra.plugin.dbt.cli;
 import java.io.File;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.*;
 import java.util.List;
@@ -88,6 +89,7 @@ import lombok.experimental.SuperBuilder;
 public class Setup extends AbstractExecScript implements RunnableTask<ScriptOutput> {
     static final private ObjectMapper MAPPER = JacksonMapper.ofYaml();
 
+    private static final String REQUIREMENTS_FILE = ".kestra-requirements.txt";
     private static final String DEFAULT_IMAGE = "python";
 
     @Schema(
@@ -173,7 +175,13 @@ public class Setup extends AbstractExecScript implements RunnableTask<ScriptOutp
         CommandsWrapper commandsWrapper = this.commands(runContext);
         Path workingDirectory = commandsWrapper.getWorkingDirectory();
 
-        List<String> commands = this.virtualEnvCommand(runContext, workingDirectory, runContext.render(this.requirements).asList(String.class));
+        var rRequirements = runContext.render(this.requirements).asList(String.class);
+        if (rRequirements != null) {
+            // requirements go through a file so none of their text reaches the shell
+            Files.writeString(workingDirectory.resolve(REQUIREMENTS_FILE), String.join("\n", rRequirements) + "\n", StandardCharsets.UTF_8);
+        }
+
+        List<String> commands = this.virtualEnvCommand(runContext, workingDirectory, rRequirements);
 
         // write profile
         File profileDir = workingDirectory.resolve(".profile").toFile();
@@ -211,13 +219,13 @@ public class Setup extends AbstractExecScript implements RunnableTask<ScriptOutp
     private List<String> virtualEnvCommand(RunContext runContext, Path workingDirectory, List<String> requirements) throws IllegalVariableEvaluationException {
         List<String> renderer = new ArrayList<>();
 
-        renderer.add(runContext.render(this.pythonPath) + " -m venv --system-site-packages " + workingDirectory + " > /dev/null");
+        renderer.add(ShellQuote.quoteWords(runContext.render(this.pythonPath)) + " -m venv --system-site-packages " + ShellQuote.quote(workingDirectory.toString()) + " > /dev/null");
 
         if (requirements != null) {
             renderer.addAll(
                 Arrays.asList(
                     "./bin/pip install pip --upgrade > /dev/null",
-                    "./bin/pip install " + String.join(" ", requirements) + " > /dev/null"
+                    "./bin/pip install -r " + ShellQuote.quote(REQUIREMENTS_FILE) + " > /dev/null"
                 )
             );
         }

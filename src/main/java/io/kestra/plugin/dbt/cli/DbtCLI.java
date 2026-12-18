@@ -707,7 +707,7 @@ public class DbtCLI extends AbstractExecScript implements RunnableTask<DbtCLI.Ou
                                     }
 
                                     if (rProjectDir.orElse(null) != null && !command.contains("--project-dir")) {
-                                        command = command.concat(" --project-dir " + rProjectDir.get());
+                                        command = command.concat(" --project-dir " + ShellQuote.quote(rProjectDir.get()));
                                     }
 
                                     if (!LogFormat.NONE.equals(rLogFormat) && !command.contains("--log-format")) {

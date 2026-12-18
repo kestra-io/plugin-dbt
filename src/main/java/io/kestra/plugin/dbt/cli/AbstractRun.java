@@ -5,7 +5,6 @@ import java.util.List;
 
 import io.kestra.core.exceptions.IllegalVariableEvaluationException;
 import io.kestra.core.models.property.Property;
-import io.kestra.core.models.tasks.runners.ScriptService;
 import io.kestra.core.runners.RunContext;
 
 import io.swagger.v3.oas.annotations.media.Schema;
@@ -60,7 +59,7 @@ public abstract class AbstractRun extends AbstractDbt {
         java.util.List<String> commands = new ArrayList<>(
             java.util.List.of(
                 this.dbtCommand(),
-                "--profiles-dir {{" + ScriptService.VAR_WORKING_DIR + "}}/.profile"
+                "--profiles-dir \"$WORKING_DIR/.profile\""
             )
         );
 
@@ -73,21 +72,25 @@ public abstract class AbstractRun extends AbstractDbt {
         }
 
         if (runContext.render(this.target).as(String.class).isPresent()) {
-            commands.add("--target " + runContext.render(this.target).as(String.class).get());
+            commands.add("--target " + ShellQuote.quote(runContext.render(this.target).as(String.class).get()));
         }
 
         if (runContext.render(this.selector).as(String.class).isPresent()) {
-            commands.add("--selector " + runContext.render(this.selector).as(String.class).get());
+            commands.add("--selector " + ShellQuote.quote(runContext.render(this.selector).as(String.class).get()));
         }
 
         if (!runContext.render(this.select).asList(String.class).isEmpty()) {
-            commands.add("--select " + String.join(" ", runContext.render(this.select).asList(String.class)));
+            commands.add("--select " + quoteWords(runContext.render(this.select).asList(String.class)));
         }
 
         if (!runContext.render(this.exclude).asList(String.class).isEmpty()) {
-            commands.add("--exclude " + String.join(" ", runContext.render(this.exclude).asList(String.class)));
+            commands.add("--exclude " + quoteWords(runContext.render(this.exclude).asList(String.class)));
         }
 
         return commands;
+    }
+
+    private static String quoteWords(List<String> items) {
+        return items.stream().map(ShellQuote::quoteWords).filter(w -> !w.isEmpty()).collect(java.util.stream.Collectors.joining(" "));
     }
 }

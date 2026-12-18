@@ -17,10 +17,8 @@ import io.kestra.core.exceptions.IllegalVariableEvaluationException;
 import io.kestra.core.models.annotations.PluginProperty;
 import io.kestra.core.models.property.Property;
 import io.kestra.core.models.tasks.*;
-import io.kestra.core.models.tasks.runners.ScriptService;
 import io.kestra.core.models.tasks.runners.TaskRunner;
 import io.kestra.core.runners.RunContext;
-import io.kestra.core.serializers.JacksonMapper;
 import io.kestra.plugin.dbt.ResultParser;
 import io.kestra.plugin.scripts.exec.scripts.models.DockerOptions;
 import io.kestra.plugin.scripts.exec.scripts.models.RunnerType;
@@ -189,11 +187,7 @@ public abstract class AbstractDbt extends Task implements RunnableTask<ScriptOut
             )
             .withInterpreter(Property.ofValue(List.of("/bin/sh", "-c")))
             .withCommands(
-                Property.ofExpression(
-                    JacksonMapper.ofJson().writeValueAsString(
-                        List.of(createDbtCommand(runContext))
-                    )
-                )
+                Property.ofValue(List.of(createDbtCommand(runContext)))
             )
             .run();
 
@@ -205,7 +199,7 @@ public abstract class AbstractDbt extends Task implements RunnableTask<ScriptOut
     private String createDbtCommand(RunContext runContext) throws IllegalVariableEvaluationException {
         List<String> commands = new ArrayList<>(
             List.of(
-                runContext.render(this.dbtPath).as(String.class).orElseThrow(),
+                ShellQuote.quoteWords(runContext.render(this.dbtPath).as(String.class).orElseThrow()),
                 "--log-format json"
             )
         );
@@ -225,9 +219,9 @@ public abstract class AbstractDbt extends Task implements RunnableTask<ScriptOut
         commands.addAll(dbtCommands(runContext));
 
         if (runContext.render(this.projectDir).as(String.class).isPresent()) {
-            commands.add("--project-dir {{" + ScriptService.VAR_WORKING_DIR + "}}" + runContext.render(this.projectDir).as(String.class).get());
+            commands.add("--project-dir \"$WORKING_DIR\"/" + ShellQuote.quote(runContext.render(this.projectDir).as(String.class).get()));
         } else {
-            commands.add("--project-dir {{" + ScriptService.VAR_WORKING_DIR + "}}");
+            commands.add("--project-dir \"$WORKING_DIR\"");
         }
 
         return String.join(" ", commands);

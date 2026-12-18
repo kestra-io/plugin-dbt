@@ -38,7 +38,7 @@ class SetupTest {
             .beforeCommands(
                 Property.ofValue(
                     List.of(
-                        "mkdir -p bin && printf '#!/bin/sh\\necho \"$@\" >> pip.log\\n' > bin/pip && chmod +x bin/pip"
+                        "mkdir -p bin && printf '#!/bin/sh\\n[ \"$2\" = -r ] && cat \"$3\" >> pip.log; exit 0\\n' > bin/pip && chmod +x bin/pip"
                     )
                 )
             )
@@ -53,7 +53,7 @@ class SetupTest {
         var pipLog = Files.readString(runContext.workingDir().resolve(Path.of("pip.log")), StandardCharsets.UTF_8);
         var profiles = Files.readString(runContext.workingDir().resolve(Path.of(".profile/profiles.yml")), StandardCharsets.UTF_8);
 
-        assertThat(pipLog, containsString("install " + PAYLOAD));
+        assertThat(pipLog, containsString(PAYLOAD));
         assertThat(profiles, containsString(PAYLOAD));
     }
 }
