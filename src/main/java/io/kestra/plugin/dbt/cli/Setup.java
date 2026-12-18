@@ -3,6 +3,7 @@ package io.kestra.plugin.dbt.cli;
 import java.io.File;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.*;
 import java.util.List;
@@ -88,6 +89,7 @@ import lombok.experimental.SuperBuilder;
 public class Setup extends AbstractExecScript implements RunnableTask<ScriptOutput> {
     static final private ObjectMapper MAPPER = JacksonMapper.ofYaml();
 
+    private static final String REQUIREMENTS_FILE = ".kestra-requirements.txt";
     private static final String DEFAULT_IMAGE = "python";
 
     @Schema(
@@ -100,7 +102,10 @@ public class Setup extends AbstractExecScript implements RunnableTask<ScriptOutp
     @Builder.Default
     @Schema(
         title = "The python interpreter to use",
-        description = "Set the python interpreter path to use."
+        description = """
+            Set the python interpreter path to use. \
+            The value is passed literally, split on whitespace: shell syntax such as `~`, `$HOME` or `ENV=x python` is not evaluated. \
+            It must not be blank."""
     )
     @NotNull
     @NotEmpty
@@ -109,7 +114,11 @@ public class Setup extends AbstractExecScript implements RunnableTask<ScriptOutp
 
     @Schema(
         title = "List of python dependencies to add to the python execution process",
-        description = "Python dependencies list to setup in the virtualenv, in the same format than requirements.txt. It must at least provides dbt."
+        description = """
+            Python dependencies list to setup in the virtualenv. It must at least provides dbt. \
+            Each item is written as one line of a requirements.txt file: use one package spec per item (for example `dbt-duckdb==1.8.0`). \
+            Several packages in one item (`dbt-core dbt-duckdb`) or pip flags added to a package (`--upgrade dbt-duckdb`) are not supported; \
+            use one item per package. A standalone option line such as `--extra-index-url https://example.com/simple` is its own item."""
     )
     @NotNull
     @PluginProperty(group = "main")
@@ -173,7 +182,11 @@ public class Setup extends AbstractExecScript implements RunnableTask<ScriptOutp
         CommandsWrapper commandsWrapper = this.commands(runContext);
         Path workingDirectory = commandsWrapper.getWorkingDirectory();
 
-        List<String> commands = this.virtualEnvCommand(runContext, workingDirectory, runContext.render(this.requirements).asList(String.class));
+        var rRequirements = runContext.render(this.requirements).asList(String.class);
+        // requirements go through a file so none of their text reaches the shell
+        Files.writeString(workingDirectory.resolve(REQUIREMENTS_FILE), String.join("\n", rRequirements) + "\n", StandardCharsets.UTF_8);
+
+        var commands = this.virtualEnvCommand(runContext, workingDirectory);
 
         // write profile
         File profileDir = workingDirectory.resolve(".profile").toFile();
@@ -208,19 +221,22 @@ public class Setup extends AbstractExecScript implements RunnableTask<ScriptOutp
             .run();
     }
 
-    private List<String> virtualEnvCommand(RunContext runContext, Path workingDirectory, List<String> requirements) throws IllegalVariableEvaluationException {
+    private List<String> virtualEnvCommand(RunContext runContext, Path workingDirectory) throws IllegalVariableEvaluationException {
         List<String> renderer = new ArrayList<>();
 
-        renderer.add(runContext.render(this.pythonPath) + " -m venv --system-site-packages " + workingDirectory + " > /dev/null");
-
-        if (requirements != null) {
-            renderer.addAll(
-                Arrays.asList(
-                    "./bin/pip install pip --upgrade > /dev/null",
-                    "./bin/pip install " + String.join(" ", requirements) + " > /dev/null"
-                )
-            );
+        var rPythonPath = runContext.render(this.pythonPath);
+        if (rPythonPath.isBlank()) {
+            throw new IllegalArgumentException("`pythonPath` must not be blank");
         }
+
+        renderer.add(ShellQuote.quoteWords(rPythonPath) + " -m venv --system-site-packages " + ShellQuote.quote(workingDirectory.toString()) + " > /dev/null");
+
+        renderer.addAll(
+            Arrays.asList(
+                "./bin/pip install pip --upgrade > /dev/null",
+                "./bin/pip install -r " + ShellQuote.quote(REQUIREMENTS_FILE) + " > /dev/null"
+            )
+        );
 
         return renderer;
     }

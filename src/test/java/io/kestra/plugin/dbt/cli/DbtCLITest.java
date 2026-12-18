@@ -564,6 +564,31 @@ class DbtCLITest {
             .build();
     }
 
+    @Test
+    void run_withShellSyntaxInProjectDir_shouldPassItAsLiteralArgument() throws Exception {
+        var projectDir = "p$(touch marker);`touch marker`;'q";
+        var task = processTask("dbt run")
+            .projectDir(Property.ofValue(projectDir))
+            .beforeCommands(
+                Property.ofValue(
+                    List.of(
+                        "mkdir -p shim && printf '#!/bin/sh\\nfor a in \"$@\"; do printf \"%%s\\\\n\" \"$a\"; done > \"$(dirname \"$0\")/../args.txt\"\\n' > shim/dbt && chmod +x shim/dbt",
+                        "export PATH=\"$PWD/shim:$PATH\""
+                    )
+                )
+            )
+            .build();
+        var runContext = TestsUtils.mockRunContext(runContextFactory, task, Map.of());
+
+        var output = task.run(runContext);
+
+        var workingDir = runContext.workingDir().path();
+        assertThat(output.getExitCode(), is(0));
+        assertThat(Files.exists(workingDir.resolve("marker")), is(false));
+        var args = Files.readAllLines(workingDir.resolve("args.txt"));
+        assertThat(args.get(args.indexOf("--project-dir") + 1), is(projectDir));
+    }
+
     private static DbtCLI.DbtCLIBuilder<?, ?> processTask(String... commands) {
         return DbtCLI.builder()
             .id(IdUtils.create())

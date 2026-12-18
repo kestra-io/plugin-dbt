@@ -17,10 +17,8 @@ import io.kestra.core.exceptions.IllegalVariableEvaluationException;
 import io.kestra.core.models.annotations.PluginProperty;
 import io.kestra.core.models.property.Property;
 import io.kestra.core.models.tasks.*;
-import io.kestra.core.models.tasks.runners.ScriptService;
 import io.kestra.core.models.tasks.runners.TaskRunner;
 import io.kestra.core.runners.RunContext;
-import io.kestra.core.serializers.JacksonMapper;
 import io.kestra.plugin.dbt.ResultParser;
 import io.kestra.plugin.scripts.exec.scripts.models.DockerOptions;
 import io.kestra.plugin.scripts.exec.scripts.models.RunnerType;
@@ -64,13 +62,19 @@ public abstract class AbstractDbt extends Task implements RunnableTask<ScriptOut
 
     @Schema(
         title = "Which directory to look in for the dbt_project.yml file",
-        description = "Default is the current working directory and its parents."
+        description = """
+            Default is the current working directory and its parents. \
+            The value is passed literally: shell syntax such as `~` or `$HOME` is not evaluated."""
     )
     Property<String> projectDir;
 
     @Builder.Default
     @Schema(
-        title = "The path to the dbt CLI"
+        title = "The path to the dbt CLI",
+        description = """
+            The value is passed literally, split on whitespace (e.g. `uv run dbt`). \
+            Shell syntax such as `~`, `$HOME` or `ENV=x dbt` is not evaluated. \
+            It must not be blank."""
     )
     Property<String> dbtPath = Property.ofValue("./bin/dbt");
 
@@ -189,11 +193,7 @@ public abstract class AbstractDbt extends Task implements RunnableTask<ScriptOut
             )
             .withInterpreter(Property.ofValue(List.of("/bin/sh", "-c")))
             .withCommands(
-                Property.ofExpression(
-                    JacksonMapper.ofJson().writeValueAsString(
-                        List.of(createDbtCommand(runContext))
-                    )
-                )
+                Property.ofValue(List.of(createDbtCommand(runContext)))
             )
             .run();
 
@@ -203,9 +203,14 @@ public abstract class AbstractDbt extends Task implements RunnableTask<ScriptOut
     }
 
     private String createDbtCommand(RunContext runContext) throws IllegalVariableEvaluationException {
+        var rDbtPath = runContext.render(this.dbtPath).as(String.class).orElse("./bin/dbt");
+        if (rDbtPath.isBlank()) {
+            throw new IllegalArgumentException("`dbtPath` must not be blank");
+        }
+
         List<String> commands = new ArrayList<>(
             List.of(
-                runContext.render(this.dbtPath).as(String.class).orElseThrow(),
+                ShellQuote.quoteWords(rDbtPath),
                 "--log-format json"
             )
         );
@@ -225,9 +230,9 @@ public abstract class AbstractDbt extends Task implements RunnableTask<ScriptOut
         commands.addAll(dbtCommands(runContext));
 
         if (runContext.render(this.projectDir).as(String.class).isPresent()) {
-            commands.add("--project-dir {{" + ScriptService.VAR_WORKING_DIR + "}}" + runContext.render(this.projectDir).as(String.class).get());
+            commands.add("--project-dir \"$WORKING_DIR\"/" + ShellQuote.quote(runContext.render(this.projectDir).as(String.class).get()));
         } else {
-            commands.add("--project-dir {{" + ScriptService.VAR_WORKING_DIR + "}}");
+            commands.add("--project-dir \"$WORKING_DIR\"");
         }
 
         return String.join(" ", commands);
