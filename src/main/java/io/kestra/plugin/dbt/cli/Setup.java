@@ -114,7 +114,11 @@ public class Setup extends AbstractExecScript implements RunnableTask<ScriptOutp
 
     @Schema(
         title = "List of python dependencies to add to the python execution process",
-        description = "Python dependencies list to setup in the virtualenv, in the same format than requirements.txt. It must at least provides dbt."
+        description = """
+            Python dependencies list to setup in the virtualenv. It must at least provides dbt. \
+            Each item is written as one line of a requirements.txt file: use one package spec per item (for example `dbt-duckdb==1.8.0`). \
+            Several packages in one item (`dbt-core dbt-duckdb`) or pip flags added to a package (`--upgrade dbt-duckdb`) are not supported; \
+            use one item per package. A standalone option line such as `--extra-index-url https://example.com/simple` is its own item."""
     )
     @NotNull
     @PluginProperty(group = "main")

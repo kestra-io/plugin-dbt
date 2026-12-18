@@ -51,7 +51,8 @@ class ShellQuoteTest {
         var workingDir = runContext.workingDir().path(true);
 
         var marker = workingDir.resolve("marker");
-        var payload = "x$(touch " + marker + ");`touch " + marker + "`;touch " + marker + ";'\"";
+        // {{ 7 * 7 }} guards against the command being rendered by Pebble a second time (AbstractDbt)
+        var payload = "x$(touch " + marker + ");`touch " + marker + "`;touch " + marker + ";'\"{{ 7 * 7 }}";
         var script = workingDir.resolve("argdump.sh");
         Files.writeString(script, "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\"; done > \"$(dirname \"$0\")/args.txt\"\n");
         Files.setPosixFilePermissions(script, PosixFilePermissions.fromString("rwxr-xr-x"));

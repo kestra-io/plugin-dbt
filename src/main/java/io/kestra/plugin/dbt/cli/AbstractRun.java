@@ -49,7 +49,7 @@ public abstract class AbstractRun extends AbstractDbt {
     @Schema(
         title = "List of nodes to include",
         description = """
-            Each item is split on whitespace into several selectors. \
+            Each item is split on whitespace into separate arguments, so a space inside one selector (such as `path:models/my dir`) is not supported. \
             Values are passed literally: shell syntax and self-quoted selectors such as `'path:models/*'` are not evaluated, so do not add quotes."""
     )
     Property<List<String>> select;
@@ -57,7 +57,7 @@ public abstract class AbstractRun extends AbstractDbt {
     @Schema(
         title = "List of models to exclude",
         description = """
-            Each item is split on whitespace into several selectors. \
+            Each item is split on whitespace into separate arguments, so a space inside one selector (such as `path:models/my dir`) is not supported. \
             Values are passed literally: shell syntax and self-quoted selectors are not evaluated, so do not add quotes."""
     )
     Property<List<String>> exclude;
