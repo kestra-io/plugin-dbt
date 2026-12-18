@@ -3,10 +3,7 @@ package io.kestra.plugin.dbt.cli;
 import java.util.Arrays;
 import java.util.stream.Collectors;
 
-/**
- * Quoting helpers for values rendered into a {@code /bin/sh -c} command line, so shell syntax in a
- * value stays literal instead of being evaluated.
- */
+/** Quotes values for a {@code /bin/sh -c} command line. */
 final class ShellQuote {
     private ShellQuote() {
     }
@@ -16,7 +13,6 @@ final class ShellQuote {
     }
 
     // split so a multi-word dbtPath and multi-selector items stay separate arguments
-
     static String quoteWords(String value) {
         return Arrays.stream(value.trim().split("\\s+"))
             .filter(word -> !word.isEmpty())

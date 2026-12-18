@@ -32,7 +32,8 @@ public abstract class AbstractRun extends AbstractDbt {
 
     @Schema(
         title = "Which target to load for the given profile",
-        description = "The value is passed literally: shell syntax is not evaluated."
+        description = """
+            The value is passed literally: shell syntax is not evaluated."""
     )
     Property<String> target;
 
@@ -47,13 +48,17 @@ public abstract class AbstractRun extends AbstractDbt {
 
     @Schema(
         title = "List of nodes to include",
-        description = "Each item is split on whitespace into several selectors. Values are passed literally: shell syntax and self-quoted selectors such as `'path:models/*'` are not evaluated, so do not add quotes."
+        description = """
+            Each item is split on whitespace into several selectors. \
+            Values are passed literally: shell syntax and self-quoted selectors such as `'path:models/*'` are not evaluated, so do not add quotes."""
     )
     Property<List<String>> select;
 
     @Schema(
         title = "List of models to exclude",
-        description = "Each item is split on whitespace into several selectors. Values are passed literally: shell syntax and self-quoted selectors are not evaluated, so do not add quotes."
+        description = """
+            Each item is split on whitespace into several selectors. \
+            Values are passed literally: shell syntax and self-quoted selectors are not evaluated, so do not add quotes."""
     )
     Property<List<String>> exclude;
 

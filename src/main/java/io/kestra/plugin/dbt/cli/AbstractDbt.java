@@ -62,14 +62,19 @@ public abstract class AbstractDbt extends Task implements RunnableTask<ScriptOut
 
     @Schema(
         title = "Which directory to look in for the dbt_project.yml file",
-        description = "Default is the current working directory and its parents. The value is passed literally: shell syntax such as `~` or `$HOME` is not evaluated."
+        description = """
+            Default is the current working directory and its parents. \
+            The value is passed literally: shell syntax such as `~` or `$HOME` is not evaluated."""
     )
     Property<String> projectDir;
 
     @Builder.Default
     @Schema(
         title = "The path to the dbt CLI",
-        description = "The value is passed literally, split on whitespace (e.g. `uv run dbt`). Shell syntax such as `~`, `$HOME` or `ENV=x dbt` is not evaluated. It must not be blank."
+        description = """
+            The value is passed literally, split on whitespace (e.g. `uv run dbt`). \
+            Shell syntax such as `~`, `$HOME` or `ENV=x dbt` is not evaluated. \
+            It must not be blank."""
     )
     Property<String> dbtPath = Property.ofValue("./bin/dbt");
 
