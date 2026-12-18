@@ -62,13 +62,14 @@ public abstract class AbstractDbt extends Task implements RunnableTask<ScriptOut
 
     @Schema(
         title = "Which directory to look in for the dbt_project.yml file",
-        description = "Default is the current working directory and its parents."
+        description = "Default is the current working directory and its parents. The value is passed literally: shell syntax such as `~` or `$HOME` is not evaluated."
     )
     Property<String> projectDir;
 
     @Builder.Default
     @Schema(
-        title = "The path to the dbt CLI"
+        title = "The path to the dbt CLI",
+        description = "The value is passed literally, split on whitespace (e.g. `uv run dbt`). Shell syntax such as `~`, `$HOME` or `ENV=x dbt` is not evaluated. It must not be blank."
     )
     Property<String> dbtPath = Property.ofValue("./bin/dbt");
 
@@ -197,9 +198,14 @@ public abstract class AbstractDbt extends Task implements RunnableTask<ScriptOut
     }
 
     private String createDbtCommand(RunContext runContext) throws IllegalVariableEvaluationException {
+        var rDbtPath = runContext.render(this.dbtPath).as(String.class).orElse("./bin/dbt");
+        if (rDbtPath.isBlank()) {
+            throw new IllegalArgumentException("`dbtPath` must not be blank");
+        }
+
         List<String> commands = new ArrayList<>(
             List.of(
-                ShellQuote.quoteWords(runContext.render(this.dbtPath).as(String.class).orElseThrow()),
+                ShellQuote.quoteWords(rDbtPath),
                 "--log-format json"
             )
         );

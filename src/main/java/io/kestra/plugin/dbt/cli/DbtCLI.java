@@ -496,7 +496,8 @@ public class DbtCLI extends AbstractExecScript implements RunnableTask<DbtCLI.Ou
         title = "dbt project directory",
         description = """
             Relative path to the project when it differs from the working directory. Added automatically to dbt commands as `--project-dir`. \
-            It must stay inside the task working directory: absolute paths, `..` escapes and symbolic links that resolve outside it are rejected."""
+            It must stay inside the task working directory: absolute paths, `..` escapes and symbolic links that resolve outside it are rejected. \
+            The value is passed literally: shell syntax such as `~` or `$HOME` is not evaluated."""
     )
     @PluginProperty(group = "connection")
     private Property<String> projectDir;

@@ -11,15 +11,12 @@ final class ShellQuote {
     private ShellQuote() {
     }
 
-    /** Quotes the whole value as a single shell word. */
     static String quote(String value) {
         return "'" + value.replace("'", "'\\''") + "'";
     }
 
-    /**
-     * Splits the value on whitespace and quotes each token, so a space still separates arguments
-     * (e.g. {@code uv run dbt}, or several dbt selectors) while shell syntax stays literal.
-     */
+    // split so a multi-word dbtPath and multi-selector items stay separate arguments
+
     static String quoteWords(String value) {
         return Arrays.stream(value.trim().split("\\s+"))
             .filter(word -> !word.isEmpty())

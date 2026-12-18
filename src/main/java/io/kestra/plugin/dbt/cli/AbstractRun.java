@@ -2,6 +2,7 @@ package io.kestra.plugin.dbt.cli;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.stream.Collectors;
 
 import io.kestra.core.exceptions.IllegalVariableEvaluationException;
 import io.kestra.core.models.property.Property;
@@ -30,7 +31,8 @@ public abstract class AbstractRun extends AbstractDbt {
     Property<Boolean> fullRefresh = Property.ofValue(Boolean.FALSE);
 
     @Schema(
-        title = "Which target to load for the given profile"
+        title = "Which target to load for the given profile",
+        description = "The value is passed literally: shell syntax is not evaluated."
     )
     Property<String> target;
 
@@ -38,17 +40,20 @@ public abstract class AbstractRun extends AbstractDbt {
         title = "The selector name to use, as defined in selectors.yml",
         description = """
             Prior to v1.6.2, this property incorrectly passed the `target` value to `--selector` instead of the selector \
-            value — if your flow relied on that broken behavior, update it to use the `target` property instead."""
+            value — if your flow relied on that broken behavior, update it to use the `target` property instead. \
+            The value is passed literally: shell syntax is not evaluated."""
     )
     Property<String> selector;
 
     @Schema(
-        title = "List of nodes to include"
+        title = "List of nodes to include",
+        description = "Each item is split on whitespace into several selectors. Values are passed literally: shell syntax and self-quoted selectors such as `'path:models/*'` are not evaluated, so do not add quotes."
     )
     Property<List<String>> select;
 
     @Schema(
-        title = "List of models to exclude"
+        title = "List of models to exclude",
+        description = "Each item is split on whitespace into several selectors. Values are passed literally: shell syntax and self-quoted selectors are not evaluated, so do not add quotes."
     )
     Property<List<String>> exclude;
 
@@ -91,6 +96,6 @@ public abstract class AbstractRun extends AbstractDbt {
     }
 
     private static String quoteWords(List<String> items) {
-        return items.stream().map(ShellQuote::quoteWords).filter(w -> !w.isEmpty()).collect(java.util.stream.Collectors.joining(" "));
+        return items.stream().map(ShellQuote::quoteWords).filter(w -> !w.isEmpty()).collect(Collectors.joining(" "));
     }
 }

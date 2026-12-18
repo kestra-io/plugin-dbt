@@ -22,6 +22,7 @@ import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.not;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
 @KestraTest
 class ShellQuoteTest {
@@ -77,7 +78,7 @@ class ShellQuoteTest {
         assertThat(args.get(args.indexOf("--target") + 1), is(payload));
         assertThat(args.get(args.indexOf("--selector") + 1), is(payload));
         // a multi-selector item still yields two arguments
-        int select = args.indexOf("--select");
+        var select = args.indexOf("--select");
         assertThat(args.get(select + 1), is("model_a"));
         assertThat(args.get(select + 2), is("model_b"));
         assertThat(args.get(args.indexOf("--exclude") + 1), is("tag:x"));
@@ -109,5 +110,35 @@ class ShellQuoteTest {
         var log = Files.readString(wd.resolve(Path.of("pip.log")));
         assertThat(log, containsString("dbt-core; $(touch marker)"));
         assertThat(log, containsString("--extra-index-url https://x.invalid/simple"));
+    }
+
+    @Test
+    void run_shouldRejectBlankDbtPath() throws Exception {
+        var built = Build.builder()
+            .id(IdUtils.create())
+            .type(Build.class.getName())
+            .taskRunner(Process.instance())
+            .dbtPath(Property.ofValue("  "))
+            .build();
+        var runContext = TestsUtils.mockRunContext(runContextFactory, built, Map.of());
+
+        var e = assertThrows(IllegalArgumentException.class, () -> built.run(runContext));
+        assertThat(e.getMessage(), containsString("dbtPath"));
+    }
+
+    @Test
+    void setup_shouldRejectBlankPythonPath() throws Exception {
+        var setup = Setup.builder()
+            .id(IdUtils.create())
+            .type(Setup.class.getName())
+            .taskRunner(Process.instance())
+            .pythonPath("  ")
+            .requirements(Property.ofValue(List.of("dbt-core")))
+            .profiles(Property.ofValue(Map.of("target", "dev")))
+            .build();
+        var runContext = TestsUtils.mockRunContext(runContextFactory, setup, Map.of());
+
+        var e = assertThrows(IllegalArgumentException.class, () -> setup.run(runContext));
+        assertThat(e.getMessage(), containsString("pythonPath"));
     }
 }
