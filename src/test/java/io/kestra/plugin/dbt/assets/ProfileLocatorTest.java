@@ -44,14 +44,55 @@ class ProfileLocatorTest {
     }
 
     @Test
-    void shouldReadTheTargetTheCommandsPickAndTheDefaultOfAnEnvVar() throws Exception {
-        assertThat(ProfileLocator.locate(PROFILES, project("carts"), List.of("dbt deps", "dbt build --target prod"), Map.of()))
+    void shouldReadTheTargetTheCommandsPick() throws Exception {
+        assertThat(ProfileLocator.locate(PROFILES, project("carts"), List.of("dbt deps", "dbt build --target prod"), Map.of("PROD_HOST", "analytics-prod.internal")))
             .contains(new ProfileLocator.Target("postgres", "analytics-prod.internal", null, "analytics"));
     }
 
     @Test
+    void shouldGiveNothingWhenTheEnvLacksAVariableEvenWithADefault() throws Exception {
+        assertThat(ProfileLocator.locate(PROFILES, project("carts"), List.of("dbt build --target prod"), Map.of())).isEmpty();
+    }
+
+    @Test
+    void shouldReadAPortAnEnvVarGivesThroughANumberFilter() throws Exception {
+        String profiles = """
+            carts:
+              target: dev
+              outputs:
+                dev:
+                  type: postgres
+                  host: db.internal
+                  port: "{{ env_var('DBT_PORT') | as_number }}"
+                  dbname: analytics
+            """;
+
+        assertThat(ProfileLocator.locate(profiles, null, List.of("dbt build"), Map.of("DBT_PORT", "6432")))
+            .contains(new ProfileLocator.Target("postgres", "db.internal", "6432", "analytics"));
+        assertThat(ProfileLocator.locate(profiles.replace("as_number", "int"), null, List.of("dbt build"), Map.of("DBT_PORT", "6432")))
+            .contains(new ProfileLocator.Target("postgres", "db.internal", "6432", "analytics"));
+    }
+
+    @Test
+    void shouldGiveNothingWhenAPortIsSetButCannotBeResolved() throws Exception {
+        String profiles = """
+            carts:
+              target: dev
+              outputs:
+                dev:
+                  type: postgres
+                  host: db.internal
+                  port: "{{ env_var('DBT_PORT') | default(5432) }}"
+                  dbname: analytics
+            """;
+
+        assertThat(ProfileLocator.locate(profiles, null, List.of("dbt build"), Map.of("DBT_PORT", "6432"))).isEmpty();
+        assertThat(ProfileLocator.locate(profiles.replace(" | default(5432)", ""), null, List.of("dbt build"), Map.of())).isEmpty();
+    }
+
+    @Test
     void shouldReadTheTargetOfDbtTargetUnlessTheCommandsPickOne() throws Exception {
-        assertThat(ProfileLocator.locate(PROFILES, project("carts"), List.of("dbt build"), Map.of("DBT_TARGET", "prod")))
+        assertThat(ProfileLocator.locate(PROFILES, project("carts"), List.of("dbt build"), Map.of("DBT_TARGET", "prod", "PROD_HOST", "analytics-prod.internal")))
             .contains(new ProfileLocator.Target("postgres", "analytics-prod.internal", null, "analytics"));
         assertThat(ProfileLocator.locate(PROFILES, project("carts"), List.of("dbt build --target dev"), Map.of("DBT_TARGET", "prod", "PG_HOST", "db.internal")))
             .contains(new ProfileLocator.Target("postgres", "db.internal", "5432", "analytics"));

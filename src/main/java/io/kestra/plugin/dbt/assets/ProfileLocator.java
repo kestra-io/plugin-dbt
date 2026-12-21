@@ -19,12 +19,15 @@ import io.kestra.plugin.dbt.cli.DbtInvocations;
 /**
  * Reads, from {@code profiles.yml}, where dbt connects: the profile picked by {@code --profile}, {@code DBT_PROFILE},
  * {@code dbt_project.yml} or the only one, and its target picked by {@code --target}, {@code DBT_TARGET} or its default.
- * A value that is an {@code env_var(...)} is read from the task's environment; any other Jinja cannot be resolved here,
- * and the target is then unknown, as it is when the commands that build or test pick different profiles or targets, a command picking none
- * counting as picking the default.
+ * A value that is an {@code env_var(...)}, optionally piped to {@code as_number}, {@code int} or {@code string}, is read from the task's
+ * environment only, its default being ignored since the variable may be set elsewhere (the image, a script, the worker). A value that
+ * cannot be resolved that way makes the target unknown, as it is when the commands that build or test pick different profiles or targets,
+ * a command picking none counting as picking the default.
  */
 public final class ProfileLocator {
-    private static final Pattern ENV_VAR = Pattern.compile("^\\{\\{\\s*env_var\\(\\s*['\"]([^'\"]+)['\"]\\s*(?:,\\s*['\"]([^'\"]*)['\"]\\s*)?\\)\\s*}}$");
+    private static final Pattern ENV_VAR = Pattern.compile(
+        "^\\{\\{\\s*env_var\\(\\s*['\"]([^'\"]+)['\"]\\s*(?:,\\s*['\"][^'\"]*['\"]\\s*)?\\)\\s*(?:\\|\\s*(?:as_number|int|string)\\s*)*}}$"
+    );
     private static final Pattern TARGET_FLAG = Pattern.compile("(?:^|\\s)(?:--target|-t)(?:\\s+|=)(\\S+)");
     private static final Pattern PROFILE_FLAG = Pattern.compile("(?:^|\\s)--profile(?:\\s+|=)(\\S+)");
 
@@ -51,7 +54,7 @@ public final class ProfileLocator {
         }
         try {
             List<String> connecting = DbtInvocations.parse(commands).stream()
-                .filter(invocation -> invocation.builds() || "test".equals(invocation.subcommand()))
+                .filter(DbtInvocations.Invocation::connects)
                 .map(DbtInvocations.Invocation::text)
                 .toList();
             Set<String> profileNames = flagValues(PROFILE_FLAG, connecting, envValue(env, "DBT_PROFILE"));
@@ -109,40 +112,41 @@ public final class ProfileLocator {
     }
 
     private static Optional<Target> target(Map<String, Object> output, Map<String, String> env) {
-        String type = resolve(output.get("type"), env);
+        Values values = new Values(output, env);
+        String type = values.get("type");
         if (type == null) {
             return Optional.empty();
         }
         String system = type.toLowerCase(Locale.ROOT);
         String host;
-        String port = resolve(output.get("port"), env);
+        String port = values.get("port");
         String database;
         switch (system) {
             case "snowflake" -> {
-                host = resolve(output.get("account"), env);
-                database = resolve(output.get("database"), env);
+                host = values.get("account");
+                database = values.get("database");
             }
             case "bigquery" -> {
-                host = first(resolve(output.get("project"), env), resolve(output.get("database"), env));
+                host = first(values.get("project"), values.get("database"));
                 database = null;
             }
             case "sqlserver", "synapse", "fabric" -> {
-                host = first(resolve(output.get("server"), env), resolve(output.get("host"), env));
-                database = resolve(output.get("database"), env);
+                host = first(values.get("server"), values.get("host"));
+                database = values.get("database");
             }
             case "mysql", "mariadb" -> {
-                host = first(resolve(output.get("server"), env), resolve(output.get("host"), env));
-                database = first(resolve(output.get("database"), env), resolve(output.get("schema"), env));
+                host = first(values.get("server"), values.get("host"));
+                database = first(values.get("database"), values.get("schema"));
             }
             default -> {
-                host = resolve(output.get("host"), env);
-                database = first(resolve(output.get("dbname"), env), resolve(output.get("database"), env));
+                host = values.get("host");
+                database = first(values.get("dbname"), values.get("database"));
             }
         }
-        return host == null ? Optional.empty() : Optional.of(new Target(system, host, port, database));
+        return host == null || values.unresolved ? Optional.empty() : Optional.of(new Target(system, host, port, database));
     }
 
-    /** @return the value, {@code null} when absent or when it holds Jinja other than one {@code env_var(...)} */
+    /** @return the value, {@code null} when absent or when it cannot be resolved: Jinja other than one {@code env_var(...)}, or a variable the env lacks */
     private static String resolve(Object value, Map<String, String> env) {
         if (value == null) {
             return null;
@@ -150,13 +154,33 @@ public final class ProfileLocator {
         String text = value.toString().trim();
         Matcher matcher = ENV_VAR.matcher(text);
         if (matcher.matches()) {
-            String resolved = env == null ? null : env.get(matcher.group(1));
-            return resolved != null ? resolved : matcher.group(2);
+            return envValue(env, matcher.group(1));
         }
         return PebbleUtil.containsOpeningBlockDelimiter(text) || text.isEmpty() ? null : text;
     }
 
     private static String first(String value, String fallback) {
         return value != null ? value : fallback;
+    }
+
+    // A field the output sets but that cannot be resolved makes the whole target unknown, rather than one recorded at a wrong address.
+    private static final class Values {
+        private final Map<String, Object> output;
+        private final Map<String, String> env;
+        private boolean unresolved;
+
+        private Values(Map<String, Object> output, Map<String, String> env) {
+            this.output = output;
+            this.env = env;
+        }
+
+        private String get(String key) {
+            Object value = output.get(key);
+            String resolved = resolve(value, env);
+            if (value != null && resolved == null) {
+                unresolved = true;
+            }
+            return resolved;
+        }
     }
 }

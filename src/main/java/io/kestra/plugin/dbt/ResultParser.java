@@ -46,7 +46,6 @@ public abstract class ResultParser {
     private static final String TABLE_ASSET_TYPE = "io.kestra.plugin.ee.assets.Table";
     private static final String DBT_PROJECT_ASSET_TYPE = "io.kestra.plugin.ee.assets.DbtProject";
     private static final String MANAGED_BY_ROLE = "managedBy";
-    private static final String TOOLS_METADATA_KEY = Asset.SYSTEM_METADATA_PREFIX + "tools";
     private static final String TOOL_NAME = "dbt";
     // How system.tools spells the platform of a table, as other plugins list it on the same assets.
     private static final Map<String, String> PLATFORMS = Map.ofEntries(
@@ -527,7 +526,7 @@ public abstract class ResultParser {
         if (nodeMetadata != null) {
             metadata.putAll(nodeMetadata);
         }
-        metadata.put(TOOLS_METADATA_KEY, tools(asset.metadata().get("system")));
+        metadata.put(Asset.TOOLS_METADATA_KEY, tools(asset.metadata().get("system")));
 
         Asset table = Custom.builder()
             .namespace(namespace)

@@ -31,4 +31,12 @@ class RunResultsCoverageTest {
         assertThat(DbtCLI.runResultsCoverRun(List.of("dbt seed; dbt run || true"))).isFalse();
         assertThat(DbtCLI.runResultsCoverRun(List.of("uv run dbt seed", "uv run dbt run"))).isFalse();
     }
+
+    @Test
+    void shouldTrustRunResultsWhenABuildingCommandSelectsNodes() {
+        assertThat(DbtCLI.runResultsCoverRun(List.of("dbt run --select orders", "dbt test"))).isTrue();
+        assertThat(DbtCLI.runResultsCoverRun(List.of("dbt seed", "dbt run -s orders"))).isTrue();
+        assertThat(DbtCLI.runResultsCoverRun(List.of("dbt run --exclude legacy", "dbt test"))).isTrue();
+        assertThat(DbtCLI.runResultsCoverRun(List.of("dbt run", "dbt test --select orders"))).isFalse();
+    }
 }

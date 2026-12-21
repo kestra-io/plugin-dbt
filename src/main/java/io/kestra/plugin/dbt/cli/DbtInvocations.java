@@ -17,6 +17,7 @@ public final class DbtInvocations {
     );
     private static final Set<String> RUN_RESULTS_WRITERS = Set.of("build", "clone", "compile", "docs", "retry", "run", "run-operation", "seed", "show", "snapshot", "test");
     private static final Set<String> BUILDING = Set.of("build", "clone", "retry", "run", "seed", "snapshot");
+    private static final Pattern SELECTOR = Pattern.compile("(?:^|\\s)(?:--select|-s|--exclude|--selector|--models|-m)(?:\\s|=|$)");
 
     private DbtInvocations() {
     }
@@ -31,6 +32,16 @@ public final class DbtInvocations {
 
         public boolean builds() {
             return BUILDING.contains(subcommand);
+        }
+
+        /** @return whether the call reaches the database of its target, so reads {@code profiles.yml} */
+        public boolean connects() {
+            return builds() || "test".equals(subcommand);
+        }
+
+        /** @return whether the call picks some nodes of the project rather than all */
+        public boolean selects() {
+            return SELECTOR.matcher(text).find();
         }
     }
 
