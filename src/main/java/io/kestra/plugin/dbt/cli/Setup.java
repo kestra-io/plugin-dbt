@@ -24,6 +24,7 @@ import io.kestra.core.models.tasks.runners.PluginUtilsService;
 import io.kestra.core.models.tasks.runners.TaskRunner;
 import io.kestra.core.runners.RunContext;
 import io.kestra.core.serializers.JacksonMapper;
+import io.kestra.core.utils.NamespaceFilesUtils;
 import io.kestra.plugin.scripts.exec.AbstractExecScript;
 import io.kestra.plugin.scripts.exec.scripts.models.DockerOptions;
 import io.kestra.plugin.scripts.exec.scripts.models.ScriptOutput;
@@ -182,8 +183,10 @@ public class Setup extends AbstractExecScript implements RunnableTask<ScriptOutp
 
     @Override
     public ScriptOutput run(RunContext runContext) throws Exception {
-        // inputFiles are written below: the wrapper would otherwise receive the Property from the getter
-        CommandsWrapper commandsWrapper = this.commands(runContext).withInputFiles(null);
+        // both are written below, so that inputFiles win over namespace files; the getter would also hand the wrapper the Property
+        CommandsWrapper commandsWrapper = this.commands(runContext)
+            .withInputFiles(null)
+            .withNamespaceFiles(null);
         Path workingDirectory = commandsWrapper.getWorkingDirectory();
 
         var rRequirements = runContext.render(this.requirements).asList(String.class);
@@ -203,6 +206,11 @@ public class Setup extends AbstractExecScript implements RunnableTask<ScriptOutp
             profilesContent,
             StandardCharsets.UTF_8
         );
+
+        var namespaceFiles = this.getNamespaceFiles();
+        if (namespaceFiles != null && !Boolean.FALSE.equals(runContext.render(namespaceFiles.getEnabled()).as(Boolean.class).orElse(true))) {
+            NamespaceFilesUtils.loadNamespaceFiles(runContext, namespaceFiles);
+        }
 
         PluginUtilsService.createInputFilesRaw(
             runContext,
@@ -259,17 +267,25 @@ public class Setup extends AbstractExecScript implements RunnableTask<ScriptOutp
             return Map.of();
         }
 
-        // A map is rendered entry by entry, so that quotes or line breaks in a value cannot break its JSON form
-        Object rInputFiles = isJsonObject(this.inputFiles.toString())
-            ? runContext.render(this.inputFiles).asMap(String.class, Object.class, additionalVars)
+        // A map is rendered entry by entry, so that quotes or line breaks in a value cannot break its JSON form.
+        // Not with asMap, which drops the null entries of a JSON string.
+        var expression = this.inputFiles.toString();
+        Object rInputFiles = isJsonObject(expression)
+            ? runContext.render(JacksonMapper.ofJson().readValue(expression, JacksonMapper.MAP_TYPE_REFERENCE), additionalVars)
             : runContext.render(this.inputFiles).as(Object.class, additionalVars).orElse(Map.of());
 
-        Map<String, String> files = rInputFiles instanceof String json
-            ? JacksonMapper.ofJson().readValue(json, FILES_TYPE)
-            : JacksonMapper.ofJson().convertValue(rInputFiles, FILES_TYPE);
+        Map<String, String> files = new HashMap<>();
+        if (rInputFiles instanceof String json) {
+            files.putAll(JacksonMapper.ofJson().readValue(json, FILES_TYPE));
+        } else {
+            // entry by entry: converting the whole map would drop its null entries
+            ((Map<?, ?>) rInputFiles).forEach(
+                (name, content) -> files.put((String) name, JacksonMapper.ofJson().convertValue(content, String.class))
+            );
+        }
 
-        // same as the other script tasks: an entry without content creates no file
-        files.values().removeIf(Objects::isNull);
+        // same as the other script tasks: a null entry of a JSON string gives an empty file
+        files.replaceAll((name, content) -> Objects.requireNonNullElse(content, ""));
 
         return files;
     }

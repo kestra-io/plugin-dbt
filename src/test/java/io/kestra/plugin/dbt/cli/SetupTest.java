@@ -129,14 +129,64 @@ class SetupTest {
     }
 
     @Test
-    void shouldSkipEntriesWithoutContent() throws Exception {
-        var runContext = runSetup("\"{{ {'a.sql': null, 'b.sql': 'b'} }}\"", Map.of());
+    void shouldSkipNullEntryOfInlineMap() throws Exception {
+        var runContext = runSetup("{a.sql: null, b.sql: b}", Map.of());
 
         assertThat(Files.exists(runContext.workingDir().path().resolve("a.sql")), is(false));
         assertThat(read(runContext, "b.sql"), is("b"));
     }
 
+    static Stream<Arguments> nullEntryForms() {
+        return Stream.of(
+            Arguments.of("JSON string", "'{\"a.sql\": null}'"),
+            Arguments.of("JSON string built with a filter", "'{\"a.sql\": {{ null | toJson }}}'")
+        );
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("nullEntryForms")
+    void shouldCreateEmptyFileForNullEntryOfJsonString(String form, String inputFiles) throws Exception {
+        var runContext = runSetup(inputFiles, Map.of());
+
+        assertThat(read(runContext, "a.sql"), is(""));
+    }
+
+    @Test
+    void shouldPreferInputFilesOverNamespaceFiles() throws Exception {
+        var namespace = "setup" + IdUtils.create().toLowerCase();
+        putNamespaceFile(namespace, "model.sql", "from namespace");
+        putNamespaceFile(namespace, "other.sql", "only in namespace");
+
+        var runContext = runSetup(
+            "{model.sql: from inputFiles}",
+            Map.of(),
+            "namespaceFiles: {enabled: true, namespaces: [%s]}".formatted(namespace)
+        );
+
+        assertThat(read(runContext, "model.sql"), is("from inputFiles"));
+        assertThat(read(runContext, "other.sql"), is("only in namespace"));
+    }
+
+    @Test
+    void shouldLoadNamespaceFilesWithoutInputFiles() throws Exception {
+        var namespace = "setup" + IdUtils.create().toLowerCase();
+        putNamespaceFile(namespace, "model.sql", "from namespace");
+
+        var runContext = runSetup(null, Map.of(), "namespaceFiles: {enabled: true, namespaces: [%s]}".formatted(namespace));
+
+        assertThat(read(runContext, "model.sql"), is("from namespace"));
+    }
+
+    private void putNamespaceFile(String namespace, String path, String content) throws Exception {
+        runContextFactory.of().storage().namespace(namespace)
+            .putFile(Path.of(path), new ByteArrayInputStream(content.getBytes(StandardCharsets.UTF_8)));
+    }
+
     private RunContext runSetup(String inputFiles, Map<String, Object> inputs) throws Exception {
+        return runSetup(inputFiles, inputs, "");
+    }
+
+    private RunContext runSetup(String inputFiles, Map<String, Object> inputs, String properties) throws Exception {
         var setup = JacksonMapper.ofYaml().readValue(
             """
                 id: %s
@@ -149,7 +199,8 @@ class SetupTest {
                 taskRunner:
                   type: io.kestra.plugin.core.runner.Process
                 inputFiles: %s
-                """.formatted("setup" + IdUtils.create(), Setup.class.getName(), inputFiles),
+                %s
+                """.formatted("setup" + IdUtils.create(), Setup.class.getName(), inputFiles, properties),
             Setup.class
         );
         var runContext = TestsUtils.mockRunContext(runContextFactory, setup, inputs);
