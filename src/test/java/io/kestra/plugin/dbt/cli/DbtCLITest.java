@@ -1,6 +1,8 @@
 package io.kestra.plugin.dbt.cli;
 
+import java.io.ByteArrayInputStream;
 import java.io.IOException;
+import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -672,7 +674,9 @@ class DbtCLITest {
     void run_withLoadManifest_shouldWriteTargetAndStateDirectory() throws Exception {
         var key = IdUtils.create() + "_manifest.json";
         var manifest = "{\"metadata\":{\"project_name\":\"shop\"},\"nodes\":{},\"sources\":{\"source.shop.raw.orders\":{\"freshness\":{\"error_after\":{\"count\":null}}}}}";
-        var task = processTask("test -f proj/target/manifest.json", "cmp proj/target/manifest.json proj/.kestra-state/manifest.json", "grep -q '\"count\":null' proj/.kestra-state/manifest.json")
+        var task = processTask(
+            "test -f proj/target/manifest.json", "cmp proj/target/manifest.json proj/.kestra-state/manifest.json", "grep -q '\"count\":null' proj/.kestra-state/manifest.json"
+        )
             .projectDir(Property.ofValue("proj"))
             .loadManifest(kv(key))
             .build();
@@ -736,7 +740,7 @@ class DbtCLITest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"../..", "../outside", "/tmp/outside"})
+    @ValueSource(strings = { "../..", "../outside", "/tmp/outside" })
     void run_withProjectDirOutsideWorkingDirectory_shouldBeRejected(String projectDir) throws Exception {
         var task = processTask("echo ok").projectDir(Property.ofValue(projectDir)).build();
         var runContext = TestsUtils.mockRunContext(runContextFactory, task, Map.of());
@@ -822,5 +826,114 @@ class DbtCLITest {
         assertThat(kvStore(runContext).get(key).isPresent(), is(false));
         TestsUtils.awaitLog(logs, l -> l.getMessage().contains("Run failed: `manifest.json` not stored"));
         assertThat(logs.stream().anyMatch(l -> l.getMessage().contains("Run failed: `manifest.json` not stored") && l.getLevel() == Level.INFO), is(true));
+    }
+
+    private static final String FAILED_RUN_RESULTS = """
+        {"results":[{"unique_id":"model.shop.a","status":"success","timing":[],"adapter_response":{}},{"unique_id":"model.shop.b","status":"error","timing":[],"adapter_response":{}}]}""";
+
+    /** A `dbt` that logs its arguments, keeps the run_results.json it was given, writes new ones and exits with the given code. */
+    private static Property<List<String>> dbtShim(String runResults, int exitCode) {
+        var write = runResults == null ? "" : "mkdir -p target; echo '%s' > target/run_results.json; ".formatted(runResults);
+        return Property.ofValue(
+            List.of("dbt() { echo \"$@\" >> dbt_calls.txt; cp target/run_results.json restored.json 2>/dev/null || true; %sreturn %d; }".formatted(write, exitCode))
+        );
+    }
+
+    private static DbtCLI durableTask(String runResults, int exitCode, String... commands) {
+        return processTask(commands).durable(Property.ofValue(true)).beforeCommands(dbtShim(runResults, exitCode)).build();
+    }
+
+    private static String dbtCalls(RunContext runContext) throws IOException {
+        return Files.readString(runContext.workingDir().path().resolve("dbt_calls.txt"));
+    }
+
+    private static void saveCheckpoint(RunContext runContext) throws Exception {
+        var uri = runContext.storage().putFile(new ByteArrayInputStream(FAILED_RUN_RESULTS.getBytes(StandardCharsets.UTF_8)), "saved.json");
+        runContext.checkpoints().set(DbtCLI.RUN_RESULTS_CHECKPOINT_KEY, uri.toString());
+    }
+
+    @Test
+    void run_withDurableAndFailure_shouldSaveRunResults() throws Exception {
+        var task = durableTask(FAILED_RUN_RESULTS, 1, "dbt build");
+        var runContext = TestsUtils.mockRunContext(runContextFactory, task, Map.of());
+
+        assertThrows(RunnableTaskException.class, () -> task.run(runContext));
+
+        var saved = runContext.checkpoints().get(DbtCLI.RUN_RESULTS_CHECKPOINT_KEY).orElseThrow();
+        try (var file = runContext.storage().getFile(URI.create(saved))) {
+            assertThat(new String(file.readAllBytes(), StandardCharsets.UTF_8).trim(), is(FAILED_RUN_RESULTS));
+        }
+    }
+
+    @Test
+    void run_withDurableAndSavedRunResults_shouldRestoreThemAndRunDbtRetry() throws Exception {
+        var task = durableTask(null, 0, "dbt build --select tag:daily --target prod");
+        var runContext = TestsUtils.mockRunContext(runContextFactory, task, Map.of());
+        saveCheckpoint(runContext);
+
+        var output = task.run(runContext);
+
+        assertThat(output.getExitCode(), is(0));
+        assertThat(dbtCalls(runContext).trim(), is("retry --target prod --log-format json --log-path logs"));
+        assertThat(Files.readString(runContext.workingDir().path().resolve("restored.json")), is(FAILED_RUN_RESULTS));
+    }
+
+    @Test
+    void run_withoutDurable_shouldNeitherSaveNorRestoreRunResults() throws Exception {
+        var task = processTask("dbt build").beforeCommands(dbtShim(FAILED_RUN_RESULTS, 1)).build();
+        var runContext = TestsUtils.mockRunContext(runContextFactory, task, Map.of());
+
+        assertThrows(RunnableTaskException.class, () -> task.run(runContext));
+        assertThat(runContext.checkpoints().get(DbtCLI.RUN_RESULTS_CHECKPOINT_KEY).isPresent(), is(false));
+
+        saveCheckpoint(runContext);
+        assertThrows(RunnableTaskException.class, () -> task.run(runContext));
+        assertThat(dbtCalls(runContext), not(containsString("retry")));
+    }
+
+    @Test
+    void run_withDurableAndSeveralCommands_shouldNotSaveRunResults() throws Exception {
+        var task = durableTask(FAILED_RUN_RESULTS, 1, "dbt seed", "dbt run");
+        var runContext = TestsUtils.mockRunContext(runContextFactory, task, Map.of());
+
+        assertThrows(RunnableTaskException.class, () -> task.run(runContext));
+
+        assertThat(runContext.checkpoints().get(DbtCLI.RUN_RESULTS_CHECKPOINT_KEY).isPresent(), is(false));
+    }
+
+    @Test
+    void run_withDurableAndKilledDbt_shouldNotSaveRunResults() throws Exception {
+        var task = durableTask(FAILED_RUN_RESULTS, 137, "dbt build");
+        var runContext = TestsUtils.mockRunContext(runContextFactory, task, Map.of());
+
+        assertThrows(RunnableTaskException.class, () -> task.run(runContext));
+
+        assertThat(runContext.checkpoints().get(DbtCLI.RUN_RESULTS_CHECKPOINT_KEY).isPresent(), is(false));
+    }
+
+    @Test
+    void run_withDurableAndRunResultsOfAnEarlierRun_shouldNotSaveThem() throws Exception {
+        var task = durableTask(null, 1, "dbt build");
+        var runContext = TestsUtils.mockRunContext(runContextFactory, task, Map.of());
+        var target = Files.createDirectories(runContext.workingDir().path(true).resolve("target"));
+        Files.writeString(target.resolve("run_results.json"), FAILED_RUN_RESULTS);
+
+        assertThrows(RunnableTaskException.class, () -> task.run(runContext));
+
+        assertThat(runContext.checkpoints().get(DbtCLI.RUN_RESULTS_CHECKPOINT_KEY).isPresent(), is(false));
+    }
+
+    @Test
+    void run_withDurableAndUnreadableRunResults_shouldWarnAndRunTheWholeCommand() throws Exception {
+        var task = durableTask(null, 0, "dbt build");
+        var runContext = TestsUtils.mockRunContext(runContextFactory, task, Map.of());
+        runContext.checkpoints().set(DbtCLI.RUN_RESULTS_CHECKPOINT_KEY, "kestra:///missing/run_results.json");
+        var logs = captureLogs();
+
+        var output = task.run(runContext);
+
+        assertThat(output.getExitCode(), is(0));
+        assertThat(dbtCalls(runContext), startsWith("build"));
+        TestsUtils.awaitLog(logs, l -> l.getMessage().contains("the whole command runs again"));
     }
 }
