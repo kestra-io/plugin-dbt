@@ -7,13 +7,14 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.nio.file.attribute.FileTime;
 import java.util.*;
 import java.util.List;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import org.apache.commons.io.FileUtils;
-import org.apache.commons.lang3.StringUtils;
 
 import io.kestra.core.exceptions.IllegalVariableEvaluationException;
 import io.kestra.core.exceptions.ResourceExpiredException;
@@ -56,7 +57,9 @@ import lombok.extern.jackson.Jacksonized;
 @Schema(
     title = "Run dbt commands via CLI",
     description = """
-        Executes dbt CLI commands in the working directory using a configurable runner or container image so you can orchestrate dbt projects inside a Kestra flow (e.g., rebuild models before downstream loads or data quality checks). Adds `--project-dir` and `--log-format` to dbt commands when applicable, parses run results, and can persist or reload `manifest.json` and `sources.json` from the KV Store."""
+        Executes dbt CLI commands in the working directory using a configurable runner or container image so you can orchestrate dbt projects inside a Kestra flow (e.g., rebuild models before downstream loads or data quality checks). Adds `--project-dir` and `--log-format` to dbt commands when applicable, parses run results, and can persist or reload `manifest.json` and `sources.json` from the KV Store.
+
+        With `durable: true`, a task with a single `dbt build`, `run`, `test`, `seed` or `snapshot` command resumes after a failure: the next attempt runs `dbt retry`, which only runs the failed and skipped nodes. The whole command runs again when it uses an option that `dbt retry` may not apply the same way, such as `--defer` or `--state`. With a remote task runner, capture `target/run_results.json` with `outputFiles`. The outputs of a resumed attempt only cover the nodes it ran, and the tables built by the failed attempt must still exist, so do not use it with an in-memory or temporary database."""
 )
 @Plugin(
     examples = {
@@ -448,6 +451,41 @@ import lombok.extern.jackson.Jacksonized;
                                 path: ":memory:"
                             target: dev
                 """
+        ),
+        @Example(
+            title = "Run `dbt build` and, if it fails, retry only the failed and skipped nodes.",
+            full = true,
+            code = """
+                id: dbt_build_resume
+                namespace: company.team
+
+                tasks:
+                  - id: dbt_build
+                    type: io.kestra.plugin.dbt.cli.DbtCLI
+                    containerImage: ghcr.io/kestra-io/dbt-postgres:latest
+                    namespaceFiles:
+                      enabled: true
+                    durable: true
+                    retry:
+                      type: constant
+                      interval: PT1M
+                      maxAttempts: 3
+                    commands:
+                      - dbt build --target prod
+                    profiles: |
+                      my_dbt_project:
+                        outputs:
+                          prod:
+                            type: postgres
+                            host: "{{ secret('POSTGRES_HOST') }}"
+                            user: "{{ secret('POSTGRES_USER') }}"
+                            password: "{{ secret('POSTGRES_PASSWORD') }}"
+                            port: 5432
+                            dbname: analytics
+                            schema: public
+                            threads: 4
+                        target: prod
+                """
         )
     },
     metrics = {
@@ -476,6 +514,7 @@ public class DbtCLI extends AbstractExecScript implements RunnableTask<DbtCLI.Ou
     private static final String FUSION_IMAGE = "ghcr.io/kestra-io/dbt-fusion";
     private static final String STATE_DIR = ".kestra-state";
     private static final String TARGET_DIR = "target";
+    static final String RUN_RESULTS_CHECKPOINT_KEY = "dbt.cli.runResults";
 
     @Schema(
         title = "dbt commands to execute",
@@ -672,7 +711,17 @@ public class DbtCLI extends AbstractExecScript implements RunnableTask<DbtCLI.Ou
                 FileUtils.writeStringToFile(profileFile, profilesString, StandardCharsets.UTF_8);
             }
 
-            var rCommands = runContext.render(this.commands).asList(String.class);
+            var rOriginalCommands = runContext.render(this.commands).asList(String.class);
+            var retryCommand = runContext.render(this.durable).as(Boolean.class).orElse(false)
+                ? DbtRetry.commandFor(rOriginalCommands)
+                : Optional.<String> empty();
+            var runResultsPath = projectWorkingDirectory.resolve("%s/run_results.json".formatted(TARGET_DIR));
+            var isResuming = retryCommand.isPresent() && restoreRunResults(runContext, runResultsPath);
+            var rCommands = isResuming ? List.of(retryCommand.get()) : rOriginalCommands;
+            if (isResuming) {
+                logger.info("Resuming the previous failed attempt: `dbt retry` only runs its failed and skipped nodes.");
+            }
+            var runResultsTimeBeforeRun = lastModifiedTime(runResultsPath);
 
             if (rEngine == Engine.FUSION && rCommands.stream().anyMatch(command -> command.contains("--partial-parse") || command.contains("--no-partial-parse"))) {
                 logger.warn("The '--partial-parse' and '--no-partial-parse' flags are not supported by the FUSION engine and will be silently ignored by dbt.");
@@ -730,6 +779,11 @@ public class DbtCLI extends AbstractExecScript implements RunnableTask<DbtCLI.Ou
                     ? so
                     : ScriptOutput.builder().exitCode(1).outputFiles(new HashMap<>()).build();
 
+                // Exit code 1 means that dbt ended by itself: when it is killed, its results can miss the nodes it never reached.
+                if (retryCommand.isPresent() && e instanceof RunnableTaskException failure && failure.getOutput() == runResults && Objects.equals(runResults.getExitCode(), 1)) {
+                    saveRunResults(runContext, runResultsPath, runResultsTimeBeforeRun, runResults);
+                }
+
                 if (this.getStoreManifest() != null) {
                     logger.info("Run failed: `manifest.json` not stored, so the previous baseline in the KV Store is kept and the failed models are retried next time.");
                 }
@@ -749,6 +803,56 @@ public class DbtCLI extends AbstractExecScript implements RunnableTask<DbtCLI.Ou
                 alerter.close();
             }
         }
+    }
+
+    // Never fails the task: without the results, the whole command runs again.
+    private static boolean restoreRunResults(RunContext runContext, Path runResultsPath) {
+        try {
+            var checkpoints = runContext.checkpoints();
+            var saved = checkpoints == null ? Optional.<String> empty() : checkpoints.get(RUN_RESULTS_CHECKPOINT_KEY);
+            if (saved.isEmpty()) {
+                return false;
+            }
+            if (!DbtArtifacts.isInsideWorkingDir(runContext.workingDir().path(), runResultsPath)) {
+                runContext.logger().warn("Could not resume the previous failed attempt, the whole command runs again: '{}' resolves outside the task working directory.", runResultsPath);
+                return false;
+            }
+            try (var is = runContext.storage().getFile(URI.create(saved.get()))) {
+                Files.createDirectories(runResultsPath.getParent());
+                Files.copy(is, runResultsPath, StandardCopyOption.REPLACE_EXISTING);
+            }
+            return true;
+        } catch (Exception e) {
+            runContext.logger().warn("Could not resume the previous failed attempt, the whole command runs again: {}", e.getMessage());
+            return false;
+        }
+    }
+
+    // Never fails the task: without the checkpoint, the next attempt runs the whole command again.
+    private static void saveRunResults(RunContext runContext, Path runResultsPath, FileTime timeBeforeRun, ScriptOutput run) {
+        try {
+            var checkpoints = runContext.checkpoints();
+            if (checkpoints == null || !DbtArtifacts.isInsideWorkingDir(runContext.workingDir().path(), runResultsPath)) {
+                return;
+            }
+
+            DbtArtifacts.restoreIfCaptured(runContext, runResultsPath.toFile(), run.getOutputFiles());
+            // An unchanged file comes from an earlier run, not from the command that just failed.
+            if (Objects.equals(lastModifiedTime(runResultsPath), timeBeforeRun) || !DbtRetry.isResumable(ResultParser.readRunResultQuietly(runResultsPath.toFile()))) {
+                return;
+            }
+
+            try (var is = Files.newInputStream(runResultsPath)) {
+                checkpoints.set(RUN_RESULTS_CHECKPOINT_KEY, runContext.storage().putFile(is, "dbt_retry_run_results.json").toString());
+            }
+            runContext.logger().info("Saved `run_results.json`, the next attempt only runs the failed and skipped nodes.");
+        } catch (Exception e) {
+            runContext.logger().warn("Could not save `run_results.json`, the next attempt runs the whole command again: {}", e.getMessage());
+        }
+    }
+
+    private static FileTime lastModifiedTime(Path file) throws IOException {
+        return Files.exists(file) ? Files.getLastModifiedTime(file) : null;
     }
 
     private WebhookAlerter buildAlerter(RunContext runContext) throws IllegalVariableEvaluationException {
