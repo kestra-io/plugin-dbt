@@ -1,7 +1,6 @@
 package io.kestra.plugin.dbt.cli;
 
 import java.io.File;
-import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -12,6 +11,7 @@ import org.apache.commons.io.FileUtils;
 
 import com.fasterxml.jackson.annotation.JsonSetter;
 import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
 import io.kestra.core.exceptions.IllegalVariableEvaluationException;
@@ -24,6 +24,7 @@ import io.kestra.core.models.tasks.runners.PluginUtilsService;
 import io.kestra.core.models.tasks.runners.TaskRunner;
 import io.kestra.core.runners.RunContext;
 import io.kestra.core.serializers.JacksonMapper;
+import io.kestra.core.utils.NamespaceFilesUtils;
 import io.kestra.plugin.scripts.exec.AbstractExecScript;
 import io.kestra.plugin.scripts.exec.scripts.models.DockerOptions;
 import io.kestra.plugin.scripts.exec.scripts.models.ScriptOutput;
@@ -91,6 +92,8 @@ public class Setup extends AbstractExecScript implements RunnableTask<ScriptOutp
 
     private static final String REQUIREMENTS_FILE = ".kestra-requirements.txt";
     private static final String DEFAULT_IMAGE = "python";
+    private static final TypeReference<Map<String, String>> FILES_TYPE = new TypeReference<>() {
+    };
 
     @Schema(
         title = "The `profiles.yml` file content. Can be an object (a map) or a string",
@@ -139,7 +142,8 @@ public class Setup extends AbstractExecScript implements RunnableTask<ScriptOutp
     @Schema(
         title = "Input files are extra files that will be available in the dbt working directory",
         description = "You can define the files as map or a JSON string. " +
-            "Each file can be defined inlined or can reference a file from Kestra's internal storage."
+            "Each file can be defined inlined or can reference a file from Kestra's internal storage. " +
+            "Expressions are rendered once: wrap dbt Jinja written in the flow in `{% raw %}`."
     )
     @PluginProperty(group = "source")
     private Property<Object> inputFiles;
@@ -179,7 +183,10 @@ public class Setup extends AbstractExecScript implements RunnableTask<ScriptOutp
 
     @Override
     public ScriptOutput run(RunContext runContext) throws Exception {
-        CommandsWrapper commandsWrapper = this.commands(runContext);
+        // both are written below, so that inputFiles win over namespace files; the getter would also hand the wrapper the Property
+        CommandsWrapper commandsWrapper = this.commands(runContext)
+            .withInputFiles(null)
+            .withNamespaceFiles(null);
         Path workingDirectory = commandsWrapper.getWorkingDirectory();
 
         var rRequirements = runContext.render(this.requirements).asList(String.class);
@@ -200,11 +207,15 @@ public class Setup extends AbstractExecScript implements RunnableTask<ScriptOutp
             StandardCharsets.UTF_8
         );
 
-        PluginUtilsService.createInputFiles(
+        var namespaceFiles = this.getNamespaceFiles();
+        if (namespaceFiles != null && !Boolean.FALSE.equals(runContext.render(namespaceFiles.getEnabled()).as(Boolean.class).orElse(true))) {
+            NamespaceFilesUtils.loadNamespaceFiles(runContext, namespaceFiles);
+        }
+
+        PluginUtilsService.createInputFilesRaw(
             runContext,
             workingDirectory,
-            this.finalInputFiles(runContext),
-            new HashMap<>()
+            this.finalInputFiles(runContext, this.getTaskRunner().additionalVars(runContext, commandsWrapper))
         );
 
         return commandsWrapper
@@ -251,9 +262,39 @@ public class Setup extends AbstractExecScript implements RunnableTask<ScriptOutp
         throw new IllegalArgumentException("The `profiles` attribute must be a String or a Map");
     }
 
-    private Map<String, String> finalInputFiles(RunContext runContext) throws IOException, IllegalVariableEvaluationException {
-        return runContext.render(this.inputFiles).as(Object.class).isPresent()
-            ? new HashMap<>(PluginUtilsService.transformInputFiles(runContext, runContext.render(this.inputFiles).as(Object.class).orElseThrow()))
-            : new HashMap<>();
+    private Map<String, String> finalInputFiles(RunContext runContext, Map<String, Object> additionalVars) throws IllegalVariableEvaluationException, JsonProcessingException {
+        if (this.inputFiles == null) {
+            return Map.of();
+        }
+
+        // A map is rendered entry by entry, so that quotes or line breaks in a value cannot break its JSON form.
+        // Not with asMap, which drops the null entries of a JSON string.
+        var expression = this.inputFiles.toString();
+        Object rInputFiles = isJsonObject(expression)
+            ? runContext.render(JacksonMapper.ofJson().readValue(expression, JacksonMapper.MAP_TYPE_REFERENCE), additionalVars)
+            : runContext.render(this.inputFiles).as(Object.class, additionalVars).orElse(Map.of());
+
+        Map<String, String> files = new HashMap<>();
+        if (rInputFiles instanceof String json) {
+            files.putAll(JacksonMapper.ofJson().readValue(json, FILES_TYPE));
+        } else {
+            // entry by entry: converting the whole map would drop its null entries
+            ((Map<?, ?>) rInputFiles).forEach(
+                (name, content) -> files.put((String) name, JacksonMapper.ofJson().convertValue(content, String.class))
+            );
+        }
+
+        // same as the other script tasks: a null entry of a JSON string gives an empty file
+        files.replaceAll((name, content) -> Objects.requireNonNullElse(content, ""));
+
+        return files;
+    }
+
+    private static boolean isJsonObject(String expression) {
+        try {
+            return JacksonMapper.ofJson().readTree(expression).isObject();
+        } catch (JsonProcessingException e) {
+            return false;
+        }
     }
 }
