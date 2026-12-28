@@ -11,6 +11,10 @@ import java.util.*;
 import java.util.List;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 import org.apache.commons.io.FileUtils;
 import org.apache.commons.lang3.StringUtils;
@@ -34,6 +38,8 @@ import io.kestra.core.storages.kv.KVValue;
 import io.kestra.core.storages.kv.KVValueAndMetadata;
 import io.kestra.plugin.dbt.ModelGraph;
 import io.kestra.plugin.dbt.ResultParser;
+import io.kestra.plugin.dbt.assets.ProfileLocator;
+import io.kestra.plugin.dbt.assets.TableScope;
 import io.kestra.plugin.dbt.models.Manifest;
 import io.kestra.plugin.dbt.models.RunResult;
 import io.kestra.plugin.scripts.exec.AbstractExecScript;
@@ -476,6 +482,7 @@ public class DbtCLI extends AbstractExecScript implements RunnableTask<DbtCLI.Ou
     private static final String FUSION_IMAGE = "ghcr.io/kestra-io/dbt-fusion";
     private static final String STATE_DIR = ".kestra-state";
     private static final String TARGET_DIR = "target";
+    private static final Pattern PROFILES_DIR_FLAG = Pattern.compile("(?:^|\\s)--profiles-dir(?:\\s+|=)(\\S+)");
 
     @Schema(
         title = "dbt commands to execute",
@@ -491,6 +498,17 @@ public class DbtCLI extends AbstractExecScript implements RunnableTask<DbtCLI.Ou
     )
     @PluginProperty(group = "source")
     private Property<String> profiles;
+
+    @Schema(
+        title = "Database asset the built tables belong to",
+        description = """
+            The id of the `io.kestra.plugin.ee.assets.Database` asset, for when dbt connects through a proxy or an alias and the host of `profiles` is not the one the database is recorded under.
+            Without it, the id is built from the target of `profiles`, `<system>:<host>[:<port>]:<database>`, and Kestra makes the tables part of the Database a deployment records as reached at that host, directly or through DNS. Each table is then `<database id>.<schema>.<table>`.
+            `profiles.yml` is read from `profiles`, else from `--profiles-dir` or `DBT_PROFILES_DIR`, else from the working or project directory. \
+            An `env_var(...)` in it is read from `env` only: a variable set elsewhere, or any other Jinja, leaves the Database unknown."""
+    )
+    @PluginProperty(group = "advanced")
+    private Property<String> databaseAsset;
 
     @Schema(
         title = "dbt project directory",
@@ -737,11 +755,11 @@ public class DbtCLI extends AbstractExecScript implements RunnableTask<DbtCLI.Ou
                     logger.info("Run failed: `sources.json` not stored, so the previous baseline in the KV Store is kept.");
                 }
 
-                var failedGraph = parseRunResults(runContext, projectWorkingDirectory, runResults, null, loggedStatuses); // no KV store: a failed run never becomes the manifest baseline
+                var failedGraph = parseRunResults(runContext, projectWorkingDirectory, runResults, null, loggedStatuses, tableScope(runContext, profilesString, commandsWrapper.getWorkingDirectory(), projectWorkingDirectory, rCommands), runResults.getExitCode() != 0 || runResultsCoverRun(rCommands)); // no KV store: a failed run never becomes the manifest baseline
                 throw new RunnableTaskException(e.getMessage(), output(runResults, failedGraph, hasWarning.get(), rOutputCompiledSql));
             }
 
-            var graph = parseRunResults(runContext, projectWorkingDirectory, runResults, storeManifestKvStore, loggedStatuses);
+            var graph = parseRunResults(runContext, projectWorkingDirectory, runResults, storeManifestKvStore, loggedStatuses, tableScope(runContext, profilesString, commandsWrapper.getWorkingDirectory(), projectWorkingDirectory, rCommands), runResults.getExitCode() != 0 || runResultsCoverRun(rCommands));
             storeSourcesIfPresent(runContext, storeSourcesKvStore, projectWorkingDirectory, runResults);
             return output(runResults, graph, hasWarning.get(), rOutputCompiledSql);
         } finally {
@@ -763,7 +781,71 @@ public class DbtCLI extends AbstractExecScript implements RunnableTask<DbtCLI.Ou
         return new WebhookAlerter(runContext, rUrl, rLevel);
     }
 
-    private ModelGraph.Stored parseRunResults(RunContext runContext, Path projectWorkingDirectory, ScriptOutput run, KVStore storeManifestKvStore, Map<String, String> loggedStatuses)
+    private TableScope tableScope(RunContext runContext, String profilesString, Path workingDirectory, Path projectWorkingDirectory, List<String> commands)
+        throws IllegalVariableEvaluationException {
+        TableScope scope = locateTableScope(runContext, profilesString, workingDirectory, projectWorkingDirectory, commands);
+        scope.databaseId(null).ifPresentOrElse(
+            id -> runContext.logger().info("The tables dbt builds are recorded under the Database asset '{}'.", id),
+            () -> runContext.logger().debug("Cannot tell from profiles.yml which database dbt connects to, so the table ids are not scoped by a Database asset. Set `databaseAsset` to name it.")
+        );
+        return scope;
+    }
+
+    private TableScope locateTableScope(RunContext runContext, String profilesString, Path workingDirectory, Path projectWorkingDirectory, List<String> commands)
+        throws IllegalVariableEvaluationException {
+        String rDatabaseAsset = runContext.render(this.databaseAsset).as(String.class).orElse(null);
+        if (rDatabaseAsset != null && !rDatabaseAsset.isBlank()) {
+            return new TableScope(rDatabaseAsset, null);
+        }
+        Map<String, String> rEnv = runContext.render(this.getEnv()).asMap(String.class, String.class);
+        String profilesContent = profilesString;
+        if (profilesContent == null || profilesContent.isBlank()) {
+            profilesContent = readProfiles(workingDirectory, projectWorkingDirectory, commands, rEnv);
+        }
+        return new TableScope(null, ProfileLocator.locate(profilesContent, projectWorkingDirectory, commands, rEnv).orElse(null));
+    }
+
+    // dbt reads profiles.yml from --profiles-dir, then DBT_PROFILES_DIR, then the current directory; commands that disagree leave it unknown.
+    static String readProfiles(Path workingDirectory, Path projectWorkingDirectory, List<String> commands, Map<String, String> env) {
+        String envDirectory = env == null || env.get("DBT_PROFILES_DIR") == null || env.get("DBT_PROFILES_DIR").isBlank() ? null : env.get("DBT_PROFILES_DIR").trim();
+        Set<Optional<String>> directories = DbtInvocations.parse(commands).stream()
+            .filter(DbtInvocations.Invocation::connects)
+            .map(invocation -> {
+                Matcher matcher = PROFILES_DIR_FLAG.matcher(invocation.text());
+                return Optional.ofNullable(matcher.find() ? matcher.group(1) : envDirectory);
+            })
+            .collect(Collectors.toSet());
+        if (directories.size() > 1) {
+            return null;
+        }
+        String directory = directories.isEmpty() ? envDirectory : directories.iterator().next().orElse(null);
+        return Stream.of(workingDirectory, projectWorkingDirectory)
+            .map(base -> directory == null ? base : base.resolve(directory))
+            .map(base -> base.resolve("profiles.yml"))
+            .filter(Files::exists)
+            .findFirst()
+            .map(DbtCLI::readQuietly)
+            .orElse(null);
+    }
+
+    private static String readQuietly(Path file) {
+        try {
+            return Files.readString(file);
+        } catch (IOException e) {
+            return null;
+        }
+    }
+
+    // Each dbt command but a few overwrites run_results.json, so it lists what was built only when the one building command is the last to write it.
+    // Otherwise the manifest stands in for it, unless a building command selects nodes: the manifest would then list nodes no command built.
+    static boolean runResultsCoverRun(List<String> commands) {
+        List<DbtInvocations.Invocation> writers = DbtInvocations.parse(commands).stream().filter(DbtInvocations.Invocation::writesRunResults).toList();
+        long building = writers.stream().filter(DbtInvocations.Invocation::builds).count();
+        return building == 0 || building == 1 && writers.getLast().builds() || writers.stream().anyMatch(writer -> writer.builds() && writer.selects());
+    }
+
+    private ModelGraph.Stored parseRunResults(RunContext runContext, Path projectWorkingDirectory, ScriptOutput run, KVStore storeManifestKvStore, Map<String, String> loggedStatuses, TableScope tableScope,
+        boolean runResultsCoverRun)
         throws IllegalVariableEvaluationException, IOException {
         File manifestFile = projectWorkingDirectory.resolve("target/manifest.json").toFile();
         File runResultsFile = projectWorkingDirectory.resolve("target/run_results.json").toFile();
@@ -784,7 +866,7 @@ public class DbtCLI extends AbstractExecScript implements RunnableTask<DbtCLI.Ou
             // each model's asset metadata, and the parsed result rides back for parseRunResult below
             // instead of being read from disk a second time.
             ResultParser.ManifestResult manifestResult = ResultParser.parseManifestWithAssets(
-                runContext, manifestFile, runResultsFile, rParseRunResults
+                runContext, manifestFile, runResultsFile, rParseRunResults, tableScope, runResultsCoverRun
             );
             runContext.logger().info(
                 "Manifest parse done. uri={}, metadata={}, nodes={}",
@@ -798,7 +880,7 @@ public class DbtCLI extends AbstractExecScript implements RunnableTask<DbtCLI.Ou
         }
 
         if (rParseRunResults && runResultsFile.exists()) {
-            URI results = ResultParser.parseRunResult(runContext, runResultsFile, manifest, true, preParsedRunResults);
+            URI results = ResultParser.parseRunResult(runContext, runResultsFile, manifest, true, preParsedRunResults, tableScope, runResultsCoverRun);
             run.getOutputFiles().put("run_results.json", results);
         }
 
