@@ -320,6 +320,7 @@ public abstract class ResultParser {
                 AssetEmit assets = assetsFor(r.getUniqueId(), modelAssets);
                 TaskRun modelTaskRun = TaskRun.builder()
                     .id(IdUtils.create())
+                    .tenantId(runContext.flowInfo().tenantId())
                     .namespace(runContext.render("{{ flow.namespace }}"))
                     .flowId(runContext.render("{{ flow.id }}"))
                     .taskId(r.getUniqueId())

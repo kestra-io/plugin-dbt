@@ -1437,6 +1437,34 @@ class ResultParserTest {
     }
 
     @Test
+    void parseRunResult_shouldGiveTheModelTaskRunsTheTenantOfTheFlow() throws Exception {
+        var runContext = mockRunContext();
+        var runResultsFile = runContext.workingDir().path(true).resolve("run_results.json");
+        Files.writeString(runResultsFile, """
+            {
+              "metadata": {
+                "dbt_version": "1.8.0"
+              },
+              "results": [
+                {
+                  "status": "success",
+                  "unique_id": "model.my_project.stg_orders",
+                  "execution_time": 0.42,
+                  "adapter_response": {},
+                  "timing": []
+                }
+              ],
+              "elapsed_time": 0.5
+            }
+            """);
+
+        ResultParser.parseRunResult(runContext, runResultsFile.toFile(), null);
+
+        assertThat(runContext.dynamicWorkerResults(), hasSize(1));
+        assertThat(runContext.dynamicWorkerResults().getFirst().getTaskRun().getTenantId(), is(runContext.flowInfo().tenantId()));
+    }
+
+    @Test
     void parseRunResult_withFusionRunStatus_shouldSucceed() throws Exception {
         var runContext = mockRunContext();
         var runResultsFile = runContext.workingDir().path(true).resolve("run_results.json");
